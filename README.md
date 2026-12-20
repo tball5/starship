@@ -104,6 +104,12 @@ The new pad and steam were designed in a separate copy of the page. This round b
   - The steam's light follows the real sun as you move around it, instead of being fixed to the screen.
   - Removed a duplicate `buildTrench` and an unused color, and restored `COARSE`, which the steam uses to limit puff size on phones.
 
+**Deluge water jets** (December 2026)
+- Water now sprays up from 36 outlets in the flame bucket, the real pad's way of cooling the plume and soaking up the noise. It turns on at T−5 s, runs through liftoff and shuts off at T+10 s. The countdown log shows both events, and the trench's inspector entry lists the outlets and timing.
+- You see the white jets clearly for about 3–4 seconds before ignition. After that the exhaust and steam mostly cover them; they show again briefly as the rocket climbs away.
+- The jets are a third kind of particle (`pKind` 3) with their own ring of 3,000 droplets and their own soft round material. They fall under gravity, stop at the underside of the mount deck and vanish when they land in the trench.
+- To change them, edit the constants in chapter 4: `DELUGE_ON` and `DELUGE_OFF` (seconds), `DELUGE_JET` (jet speed in m/s) and the `DELUGE` outlet layout.
+
 ## Where it stands, and what's next
 
 The page works, loads its engine from the repo, and the issues found in the review are fixed. These suggestions from the review were **not** part of this round:
@@ -117,9 +123,8 @@ The page works, loads its engine from the repo, and the issues found in the revi
 - **Coastline data** is about 106 KB on one line inside `index.html`. Moving it to `land-data.js` would make the file easier to edit and diff.
 - **Splitting the script into modules** along the chapter lines (`vehicle.js`, `site.js`, `flight.js` and so on, plus `styles.css`). Now that the page loads as a module, this is a small step.
 - **Chapters still reach into each other.** The flight chapter updates interface panels and camera state directly. A few small `ui.*` / `cam.*` functions would make the boundaries clean.
-- **Steam on phones.** Steam puffs can be up to 140 px across on phones (260 px on desktop). Check the performance panel on a real phone during liftoff; if frames drop, lower `uCap` or the steam count.
+- **Steam and water on phones.** Steam puffs (plus up to 3,000 water droplets) can be up to 140 px across on phones (260 px on desktop). Check the performance panel on a real phone during liftoff; if frames drop, lower `uCap`, the steam count or the deluge rate in `emitDeluge`.
 - **Steam draw order.** Steam puffs aren't sorted by distance, so overlapping edges can occasionally pop.
-- **Deluge water.** The real pad sprays water up into the plume from a few seconds before ignition. It would show for about 3–5 seconds before the steam covers it.
 - **Smaller items.**
   - `INFO` entries are unlabeled arrays (`[eyebrow, title, body, rows]`) and would read better as objects.
   - The two `<style>` blocks should be merged.
