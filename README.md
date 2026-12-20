@@ -1,6 +1,6 @@
 # Starbase Pad Blueprint
 
-An interactive 3D blueprint of the Starship launch site at Starbase, Texas. It's drawn as a glowing technical drawing over a golden-hour Boca Chica landscape. You can run a full mission: terminal count, liftoff, Max-Q, hot staging, Super Heavy's boostback and tower catch, and Starship's climb to a 200 km orbit over a round Earth.
+An interactive 3D blueprint of the Starship launch site at Starbase, Texas, with the Pad 2 launch mount and flame trench. It's drawn as a glowing technical drawing over a golden-hour Boca Chica landscape. You can run a full mission, from steam billowing out of the trench at ignition through liftoff, Max-Q, hot staging, Super Heavy's boostback and tower catch, and Starship's climb to a 200 km orbit over a round Earth.
 
 It's a single web page (`index.html`) plus a local copy of [three.js](https://threejs.org) r187. There's no build step and nothing to install.
 
@@ -45,10 +45,10 @@ The script is split into 11 numbered chapters. There's a table of contents at th
 1. **Setup**: renderer, the two scenes (Earth in kilometres, site in metres), cameras, sun, `SPEC` (every vehicle and site figure), shared math, and the **shared state** block. Every variable or page element used by more than one chapter is declared in that block.
 2. **Drawing kit**: blueprint materials, shape helpers, `LINE_LIFT`.
 3. **Vehicle**: Super Heavy and Starship models, sized from `SPEC`.
-4. **Launch site**: launch mount, tower and chopsticks, tank farm, pad lines. It then merges fixed parts into a few draw calls (`bake()`).
-5. **Landscape**: terrain, dunes, beach, Gulf water shader, scrub, road.
+4. **Launch site**: Pad 2 launch mount and flame trench, tower and chopsticks, tank farm, pad lines. It then merges fixed parts into a few draw calls (`bake()`).
+5. **Landscape**: terrain, dunes, beach, Gulf water shader, the solid flame-trench pit, scrub, road.
 6. **Earth & sky**: sky dome, stars, globe, city lights, atmosphere, flight trails.
-7. **Exhaust**: particle plumes.
+7. **Exhaust**: particle plumes, and the steam clouds that roll out of both ends of the flame trench.
 8. **Flight**: countdown events, scripted ship ascent, simulated booster return, launch controls.
 9. **Camera**: preset views, follow-orbit, look / move / fly.
 10. **Interface**: callouts, part inspector, telemetry, vehicle data sheet, performance monitor.
@@ -62,6 +62,7 @@ Edit `SPEC` in chapter 1. The models, callouts, inspector, vehicle data sheet, c
 
 - Booster engine rings (`BOOSTER_RINGS`) set the engine count, the gimballed and fixed counts, the exhaust groups and the MECO log line.
 - `SPEC.ship.height` sets the ship's tank length. The nose and skirt lengths are `NOSE` and `SKIRT` in chapter 3.
+- The launch mount and flame trench sizes are `SPEC.site.mount`, `mountBase` and `trench` (estimated from photos). The trench shape is `bucketY()` in chapter 4; the mount, the trench, the solid pit, the ground lines, the water and the steam all follow it.
 - The catch point (`CATCH_POS`, chapter 8) is computed from the grid-fin dimensions (`FIN_Y`, `FIN_T`) and chopstick dimensions (`CH`, `CARRIAGE_LIFT`, `ARM_Y`, `ARM_H`). If you move the fins or arms, the booster still lands on the arms.
 
 ## What changed in this round
@@ -85,6 +86,24 @@ This round started from a code review of the version uploaded on Oct 21, 2026 (c
 
 **Verified** in headless Chromium at 1440×900 and 390×844: the full mission runs from countdown to orbit, including the booster catch, with no console errors or warnings. All three boot-guard messages were checked, and so was the keyboard behavior.
 
+**Pad 2 launch mount, flame trench and steam** (December 2026)
+
+The new pad and steam were designed in a separate copy of the page. This round brought them into the repo version, on three.js r187 with all the fixes above, and fixed what the review of that copy found:
+- **New, from that copy:**
+  - A square steel launch mount with a water-cooled top plate, standing on sloped walls along the rims of a sunken flame trench.
+  - A double-sided flame bucket that splits the exhaust at its ridge and sends it out both ends of the trench.
+  - Steam clouds that billow out of the trench exits and tower up, lit orange at the base by the engines.
+  - A new Engines view from down in the trench.
+  - Inspector and data-sheet entries for the pad and trench.
+- **Fixed during the move:**
+  - **Jagged ground at the trench.** The ground mesh couldn't follow the trench walls and left spikes and patches of sea water along the rim. The ground now stops exactly at the trench edge, and the trench has its own solid concrete pit.
+  - **No depth in the pit.** The scene has no shadow maps, so the pit shades itself: the low western sun lights only a band along the top of the east wall, the deck shades the middle, and the floor darkens with depth and into the corners. The blueprint fill over the trench is lighter, so the concrete shows through.
+  - **Camera jumping out of the trench.** In the Engines view, the first scroll or key press used to lift the camera out of the trench. The camera may now go down to 1.5 m above the trench floor.
+  - **Lines floating over the pit.** The floor grid, the pad outline and its hatching now stop at the trench edges.
+  - The trench now hides from orbit with the rest of the site, and its line details use `LINE_LIFT`.
+  - The steam's light follows the real sun as you move around it, instead of being fixed to the screen.
+  - Removed a duplicate `buildTrench` and an unused color, and restored `COARSE`, which the steam uses to limit puff size on phones.
+
 ## Where it stands, and what's next
 
 The page works, loads its engine from the repo, and the issues found in the review are fixed. These suggestions from the review were **not** part of this round:
@@ -98,6 +117,9 @@ The page works, loads its engine from the repo, and the issues found in the revi
 - **Coastline data** is about 106 KB on one line inside `index.html`. Moving it to `land-data.js` would make the file easier to edit and diff.
 - **Splitting the script into modules** along the chapter lines (`vehicle.js`, `site.js`, `flight.js` and so on, plus `styles.css`). Now that the page loads as a module, this is a small step.
 - **Chapters still reach into each other.** The flight chapter updates interface panels and camera state directly. A few small `ui.*` / `cam.*` functions would make the boundaries clean.
+- **Steam on phones.** Steam puffs can be up to 140 px across on phones (260 px on desktop). Check the performance panel on a real phone during liftoff; if frames drop, lower `uCap` or the steam count.
+- **Steam draw order.** Steam puffs aren't sorted by distance, so overlapping edges can occasionally pop.
+- **Deluge water.** The real pad sprays water up into the plume from a few seconds before ignition. It would show for about 3–5 seconds before the steam covers it.
 - **Smaller items.**
   - `INFO` entries are unlabeled arrays (`[eyebrow, title, body, rows]`) and would read better as objects.
   - The two `<style>` blocks should be merged.
@@ -118,7 +140,7 @@ For r187 with esbuild 0.28.2, the SHA-256 of `three.module.min.js` is `07db7ffc6
 
 ## Rolling back
 
-The version before this work is commit `dfa829d`. To restore just that page:
+The original upload is commit `dfa829d`, and the version before Pad 2 was added is commit `2dd257e`. To restore just the original page:
 
 ```bash
 git checkout dfa829d -- index.html
