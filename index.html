@@ -271,8 +271,40 @@ button.primary.reset{border-color:var(--accent);color:var(--accent)}
   </section>
 </div>
 
-<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js"></script>
+<div class="modal" id="bootError" hidden>
+  <div class="modal-card panel" role="alertdialog" aria-labelledby="bootErrorTitle" aria-describedby="bootErrorMsg">
+    <div class="eyebrow">Starbase pad blueprint</div>
+    <h3 id="bootErrorTitle">The 3D view couldn't start</h3>
+    <p id="bootErrorMsg"></p>
+  </div>
+</div>
+
 <script>
+/* Boot guard: if three.js fails to load or WebGL can't start, say why instead of leaving a blank page.
+   main() sets window.__booted when it finishes; errors after that are left to the console. */
+(() => {
+  const show = msg => {
+    if (window.__booted) return;
+    const box = document.getElementById('bootError');
+    document.getElementById('bootErrorMsg').textContent = msg;
+    box.hidden = false;
+  };
+  addEventListener('error', e => {
+    if (window.__booted) return;
+    if (e.target && e.target.tagName === 'SCRIPT') {
+      show(location.protocol === 'file:'
+        ? 'Browsers block JavaScript modules on pages opened straight from disk. Serve the folder instead, for example with "python3 -m http.server", then open http://localhost:8000.'
+        : 'The 3D engine (vendor/three/three.module.js) did not load. Check that the vendor folder was deployed with the page.');
+    } else if (e.message) {
+      show(/webgl/i.test(e.message) ? 'This browser or device could not create a WebGL context. Try another browser, or turn on hardware acceleration.' : e.message);
+    }
+  }, true);
+})();
+</script>
+<script type="importmap">{ "imports": { "three": "./vendor/three/three.module.js" } }</script>
+<script type="module">
+import * as THREE from 'three';
+
 function main() {
 /* ───────────────────────────────────────────────────────────────────────────────
    STARBASE PAD BLUEPRINT
@@ -298,6 +330,9 @@ function main() {
    1. SETUP
    Renderer, the two scenes (Earth in km, site in metres), cameras, sun, shared math.
    ═══════════════════════════════════════════════════════════════════════════════ */
+/* Colour pipeline as it was under three r147, which this scene was tuned for: colours are used exactly
+   as written and nothing is converted on output. Must run before any THREE.Color is created. */
+THREE.ColorManagement.enabled = false;
 const V3 = THREE.Vector3;
 // Natural Earth 1:50m land outlines: kept in the #land-data block at the end of the file
 const LAND = document.getElementById('land-data').textContent.trim();
@@ -307,6 +342,7 @@ const stageEl = document.getElementById('stage');
 const renderer = new THREE.WebGLRenderer({ antialias: true, logarithmicDepthBuffer: true });
 const COARSE = matchMedia('(pointer: coarse)').matches;   // phones and tablets
 const pixelRatio = () => Math.min(devicePixelRatio, 2);   // 2× on phones too: sharp lines on 3× screens, still 30 fps
+renderer.outputColorSpace = THREE.LinearSRGBColorSpace;   // see the colour note above
 renderer.setPixelRatio(pixelRatio());
 renderer.setSize(innerWidth, innerHeight);
 stageEl.appendChild(renderer.domElement);
@@ -326,10 +362,11 @@ const camE = new THREE.PerspectiveCamera(42, innerWidth / innerHeight, 0.5, 6000
 
 /* low sun in the west-southwest: golden hour at Boca Chica */
 const SUN_DIR = new V3(-0.95, 0.16, 0.2).normalize();
-const sunLight = new THREE.DirectionalLight(0xffcf96, 1.25);
+// Intensities are × π: since r155 three.js uses physical light units, and r147 multiplied by π internally.
+const sunLight = new THREE.DirectionalLight(0xffcf96, 1.25 * Math.PI);
 sunLight.position.copy(SUN_DIR).multiplyScalar(1000);
 scene.add(sunLight);
-scene.add(new THREE.HemisphereLight(0xa9c1e6, 0x6e5a3c, 0.75));
+scene.add(new THREE.HemisphereLight(0xa9c1e6, 0x6e5a3c, 0.75 * Math.PI));
 // the point the camera aims at; moved by the camera controls (chapter 9)
 const controls = { target: new V3() };
 
@@ -2049,8 +2086,7 @@ function updateHud(realDt) {
    11. MAIN LOOP
    Runs one frame: simulation, hardware, engines, camera, world, draw, interface.
    ═══════════════════════════════════════════════════════════════════════════════ */
-const clock = new THREE.Clock();
-let pulseT = 0, elapsed = 0;
+let pulseT = 0, elapsed = 0, lastTick = performance.now();
 setDimsVisible(true);
 
 /* Calm mode: the scene still has gentle motion (waves, the pad pulse), so it never fully stops,
@@ -2114,7 +2150,8 @@ function frame() {
   if (now - lastDraw < minGap) { requestAnimationFrame(frame); return; }
   lastDraw = now;
   renderer.info.reset();
-  const realDt = Math.min(clock.getDelta(), 0.05);
+  const realDt = Math.min((now - lastTick) / 1000, 0.05);   // seconds since the last drawn frame
+  lastTick = now;
   const dt = paused ? 0 : realDt;   // simulation time; the camera keeps using real time
   elapsed += realDt;
 
@@ -2142,9 +2179,10 @@ function resize() {
 addEventListener('resize', resize);
 resize();
 requestAnimationFrame(frame);
+window.__booted = true;   // tells the boot guard (top of this file) that startup succeeded
 }
-// the coastline data block sits below this script, so start once the page has finished parsing
-if (document.readyState === 'loading') addEventListener('DOMContentLoaded', main); else main();
+// Module scripts run after the whole page is parsed, so the coastline data block below is already there.
+main();
 </script>
 
 <!-- Coastline data: Natural Earth 1:50m land (public domain) via the world-atlas package.
