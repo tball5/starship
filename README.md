@@ -1,0 +1,133 @@
+# Starbase Pad Blueprint
+
+An interactive 3D blueprint of the Starship launch site at Starbase, Texas. It's drawn as a glowing technical drawing over a golden-hour Boca Chica landscape. You can run a full mission: terminal count, liftoff, Max-Q, hot staging, Super Heavy's boostback and tower catch, and Starship's climb to a 200 km orbit over a round Earth.
+
+It's a single web page (`index.html`) plus a local copy of [three.js](https://threejs.org) r187. There's no build step and nothing to install.
+
+## Running it
+
+The page loads three.js as a JavaScript module, and browsers block modules on pages opened straight from disk (`file://`). Serve the folder over HTTP instead:
+
+```bash
+python3 -m http.server 8000
+```
+
+Then open <http://localhost:8000>. Any static file server works (`npx serve`, VS Code Live Server, and so on). On GitHub Pages it works as is: publish the repository root, and keep the `vendor/` folder next to `index.html`.
+
+If the page can't start, it explains why instead of staying blank. It catches three cases: the page was opened from disk, `vendor/three` is missing, or the device has no WebGL.
+
+## Controls
+
+| Action | Mouse / keyboard | Touch |
+| --- | --- | --- |
+| Look around (or orbit the rocket while following it) | Drag | Drag |
+| Move forward / back (or zoom while following) | Scroll | Pinch |
+| Fly | W A S D, arrow keys, Q / E down / up, Shift for speed | — |
+| Pause / resume | P | Pause button |
+| Inspect a part | Click it | Tap it |
+
+The **Camera** panel has preset views, follow ship / follow booster, the stage-separation view, callouts with dimension lines, the vehicle data sheet and the performance monitor.
+
+## Files
+
+```
+index.html               the whole app: styles, page, scene and simulation, plus coastline data at the end
+vendor/three/            three.js r187
+  three.module.min.js    official ES module build, minified into one file (see "Updating three.js")
+  LICENSE                three.js MIT license
+README.md
+```
+
+### Inside `index.html`
+
+The script is split into 11 numbered chapters. There's a table of contents at the top of the script.
+
+1. **Setup**: renderer, the two scenes (Earth in kilometres, site in metres), cameras, sun, `SPEC` (every vehicle and site figure), shared math, and the **shared state** block. Every variable or page element used by more than one chapter is declared in that block.
+2. **Drawing kit**: blueprint materials, shape helpers, `LINE_LIFT`.
+3. **Vehicle**: Super Heavy and Starship models, sized from `SPEC`.
+4. **Launch site**: launch mount, tower and chopsticks, tank farm, pad lines. It then merges fixed parts into a few draw calls (`bake()`).
+5. **Landscape**: terrain, dunes, beach, Gulf water shader, scrub, road.
+6. **Earth & sky**: sky dome, stars, globe, city lights, atmosphere, flight trails.
+7. **Exhaust**: particle plumes.
+8. **Flight**: countdown events, scripted ship ascent, simulated booster return, launch controls.
+9. **Camera**: preset views, follow-orbit, look / move / fly.
+10. **Interface**: callouts, part inspector, telemetry, vehicle data sheet, performance monitor.
+11. **Main loop**: runs one frame, with a frame-rate cap and a calm mode that saves power.
+
+The coastline data (Natural Earth 1:50m land) sits in a `<script type="text/plain" id="land-data">` block at the end of the file.
+
+### Changing the vehicle or site
+
+Edit `SPEC` in chapter 1. The models, callouts, inspector, vehicle data sheet, countdown log text and tower catch all read from it. For example:
+
+- Booster engine rings (`BOOSTER_RINGS`) set the engine count, the gimballed and fixed counts, the exhaust groups and the MECO log line.
+- `SPEC.ship.height` sets the ship's tank length. The nose and skirt lengths are `NOSE` and `SKIRT` in chapter 3.
+- The catch point (`CATCH_POS`, chapter 8) is computed from the grid-fin dimensions (`FIN_Y`, `FIN_T`) and chopstick dimensions (`CH`, `CARRIAGE_LIFT`, `ARM_Y`, `ARM_H`). If you move the fins or arms, the booster still lands on the arms.
+
+## What changed in this round
+
+This round started from a code review of the version uploaded on Oct 21, 2026 (commit `dfa829d`).
+
+**three.js r147 from a CDN → r187 in the repo** (commit `a2f07b2`)
+- three.js r187 is committed under `vendor/three/` and loaded with an import map. It's the official npm release, minified into a single file (750 KB, about 190 KB gzipped; see "Updating three.js"). The r147 global `three.min.js` used before was removed upstream in r160, so the page couldn't be upgraded without this move. It also no longer depends on jsDelivr being reachable.
+- The look is kept the same. Two three.js defaults changed after r147: color management, and physical light units. The page turns color management off with linear output and multiplies both light intensities by π, which is what r147 did internally. Screenshots before and after match within one or two color levels.
+- `THREE.Clock` (deprecated in r183) is replaced with `performance.now()` timing.
+- A boot guard shows a clear message if three.js or WebGL fails to start.
+
+**Review fixes** (commit `0674b26`)
+- **Ground lines**: every line drawn on the ground uses one `LINE_LIFT` constant. The renderer's logarithmic depth buffer writes depth from the shader, so `polygonOffset` silently does nothing. The road's unused offset was removed, and the tank farm outline is now lifted like the rest. The z-fighting fix in `dfa829d` had missed it.
+- **Shoreline**: its numbers are defined once (`SHORE_K`). The water shader's shoreline function is generated from them, so the foam can't drift off the beach.
+- **`SPEC` is the single source**: engine counts, stack height, grid fins, clamps, tower height and ship lengths are derived from it instead of being typed twice. The tower catch is computed from named dimensions instead of copied numbers.
+- **Declaration order**: shared state and page elements are declared before anything uses them. ESLint's `no-use-before-define` reports 0 findings, down from about 90. `var` was removed.
+- **Dead code**: removed `COARSE`, `SPACE` and `clamp01`.
+- **Keyboard**: flying keys are ignored while the vehicle data sheet is open, and arrow keys scroll the inspector and data sheet instead of moving the camera.
+- **Same scene every load**: scrub, stars and city lights use a seeded random generator. Exhaust and launch shake stay random on purpose.
+
+**Verified** in headless Chromium at 1440×900 and 390×844: the full mission runs from countdown to orbit, including the booster catch, with no console errors or warnings. All three boot-guard messages were checked, and so was the keyboard behavior.
+
+## Where it stands, and what's next
+
+The page works, loads its engine from the repo, and the issues found in the review are fixed. These suggestions from the review were **not** part of this round:
+
+- **Performance monitor is on by default.** It's a developer tool; hide it by default, or show it only with `?debug` or a key. Its CSS also duplicates `.panel`.
+- **Accessibility.**
+  - `#stage` needs `role="img"` for its label to be read.
+  - The vehicle data sheet doesn't keep keyboard focus inside it.
+  - The part inspector is only reachable by clicking the 3D scene.
+- **Frame rate while dragging.** The 30 fps cap (`MAX_FPS`) also applies during interaction. 60 fps while touching and 30 fps when idle would feel smoother on high-refresh screens.
+- **Coastline data** is about 106 KB on one line inside `index.html`. Moving it to `land-data.js` would make the file easier to edit and diff.
+- **Splitting the script into modules** along the chapter lines (`vehicle.js`, `site.js`, `flight.js` and so on, plus `styles.css`). Now that the page loads as a module, this is a small step.
+- **Chapters still reach into each other.** The flight chapter updates interface panels and camera state directly. A few small `ui.*` / `cam.*` functions would make the boundaries clean.
+- **Smaller items.**
+  - `INFO` entries are unlabeled arrays (`[eyebrow, title, body, rows]`) and would read better as objects.
+  - The two `<style>` blocks should be merged.
+  - The phone layout uses fixed pixel offsets that depend on the telemetry panel's height.
+
+## Updating three.js
+
+`vendor/three/three.module.min.js` is the official npm build of three.js (`three.module.js` plus the `three.core.js` it imports), combined and minified with esbuild. The output is reproducible: the same three.js and esbuild versions always give the same file. To rebuild it, or to check the committed copy, run:
+
+```bash
+npm pack three@0.187.0
+tar xzf three-0.187.0.tgz
+npx esbuild@0.28.2 package/build/three.module.js --bundle --minify --format=esm --outfile=vendor/three/three.module.min.js
+cp package/LICENSE vendor/three/
+```
+
+For r187 with esbuild 0.28.2, the SHA-256 of `three.module.min.js` is `07db7ffc6f3d0e7843bc4a66d2aa0fc2d749c1d632aec39ccab492f1535e6b9a`. To upgrade, change `0.187.0` to the new version (for example `0.188.0`). Then check the [migration guide](https://github.com/mrdoob/three.js/wiki/Migration-Guide) for changes to shader chunks, lighting or color handling. The scene uses custom shaders and `onBeforeCompile`.
+
+## Rolling back
+
+The version before this work is commit `dfa829d`. To restore just that page:
+
+```bash
+git checkout dfa829d -- index.html
+```
+
+That version loads three r147 from jsDelivr, so it doesn't need `vendor/`. To undo the whole merge, revert it on GitHub or with `git revert`.
+
+## Credits
+
+- [three.js](https://threejs.org): MIT license, see `vendor/three/LICENSE`.
+- Coastlines: [Natural Earth](https://www.naturalearthdata.com) 1:50m land (public domain), via the world-atlas package.
+- Vehicle and site figures are approximate public values for Starship Block 2. The ship follows a timeline modeled on real test flights; the booster return is simulated.

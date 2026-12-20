@@ -271,15 +271,47 @@ button.primary.reset{border-color:var(--accent);color:var(--accent)}
   </section>
 </div>
 
-<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js"></script>
+<div class="modal" id="bootError" hidden>
+  <div class="modal-card panel" role="alertdialog" aria-labelledby="bootErrorTitle" aria-describedby="bootErrorMsg">
+    <div class="eyebrow">Starbase pad blueprint</div>
+    <h3 id="bootErrorTitle">The 3D view couldn't start</h3>
+    <p id="bootErrorMsg"></p>
+  </div>
+</div>
+
 <script>
+/* Boot guard: if three.js fails to load or WebGL can't start, say why instead of leaving a blank page.
+   main() sets window.__booted when it finishes; errors after that are left to the console. */
+(() => {
+  const show = msg => {
+    if (window.__booted) return;
+    const box = document.getElementById('bootError');
+    document.getElementById('bootErrorMsg').textContent = msg;
+    box.hidden = false;
+  };
+  addEventListener('error', e => {
+    if (window.__booted) return;
+    if (e.target && e.target.tagName === 'SCRIPT') {
+      show(location.protocol === 'file:'
+        ? 'Browsers block JavaScript modules on pages opened straight from disk. Serve the folder instead, for example with "python3 -m http.server", then open http://localhost:8000.'
+        : 'The 3D engine (vendor/three/three.module.min.js) did not load. Check that the vendor folder was deployed with the page.');
+    } else if (e.message) {
+      show(/webgl/i.test(e.message) ? 'This browser or device could not create a WebGL context. Try another browser, or turn on hardware acceleration.' : e.message);
+    }
+  }, true);
+})();
+</script>
+<script type="importmap">{ "imports": { "three": "./vendor/three/three.module.min.js" } }</script>
+<script type="module">
+import * as THREE from 'three';
+
 function main() {
 /* ───────────────────────────────────────────────────────────────────────────────
    STARBASE PAD BLUEPRINT
    One page, eleven chapters. Each chapter builds its part of the scene and, where it changes
    over time, exposes one update function that the main loop (chapter 11) calls every frame.
 
-    1. Setup ............ renderer, scenes, cameras, sun, shared math
+    1. Setup ............ renderer, scenes, cameras, sun, figures, shared math, shared state
     2. Drawing kit ...... blueprint materials and shape helpers
     3. Vehicle .......... Super Heavy and Starship models
     4. Launch site ...... mount, tower + chopsticks, tank farm, pad lines, batching
@@ -296,8 +328,12 @@ function main() {
 
 /* ═══════════════════════════════════════════════════════════════════════════════
    1. SETUP
-   Renderer, the two scenes (Earth in km, site in metres), cameras, sun, shared math.
+   Renderer, the two scenes (Earth in km, site in metres), cameras, sun, vehicle figures (SPEC),
+   shared math, and the shared state and page elements that later chapters use.
    ═══════════════════════════════════════════════════════════════════════════════ */
+/* Colour pipeline as it was under three r147, which this scene was tuned for: colours are used exactly
+   as written and nothing is converted on output. Must run before any THREE.Color is created. */
+THREE.ColorManagement.enabled = false;
 const V3 = THREE.Vector3;
 // Natural Earth 1:50m land outlines: kept in the #land-data block at the end of the file
 const LAND = document.getElementById('land-data').textContent.trim();
@@ -305,8 +341,8 @@ const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 const stageEl = document.getElementById('stage');
 const renderer = new THREE.WebGLRenderer({ antialias: true, logarithmicDepthBuffer: true });
-const COARSE = matchMedia('(pointer: coarse)').matches;   // phones and tablets
 const pixelRatio = () => Math.min(devicePixelRatio, 2);   // 2× on phones too: sharp lines on 3× screens, still 30 fps
+renderer.outputColorSpace = THREE.LinearSRGBColorSpace;   // see the colour note above
 renderer.setPixelRatio(pixelRatio());
 renderer.setSize(innerWidth, innerHeight);
 stageEl.appendChild(renderer.domElement);
@@ -318,7 +354,7 @@ renderer.info.autoReset = false;   // two passes per frame: reset manually so th
    planet fits in depth precision; the main pass (site + rocket) works in metres. */
 const scene = new THREE.Scene();
 const earthScene = new THREE.Scene();
-const HAZE = new THREE.Color(0xe8c9a6), SPACE = new THREE.Color(0x01030a);
+const HAZE = new THREE.Color(0xe8c9a6);
 scene.fog = new THREE.Fog(HAZE.getHex(), 5000, 32000);
 
 const camera = new THREE.PerspectiveCamera(42, innerWidth / innerHeight, 1.5, 120000);
@@ -326,26 +362,43 @@ const camE = new THREE.PerspectiveCamera(42, innerWidth / innerHeight, 0.5, 6000
 
 /* low sun in the west-southwest: golden hour at Boca Chica */
 const SUN_DIR = new V3(-0.95, 0.16, 0.2).normalize();
-const sunLight = new THREE.DirectionalLight(0xffcf96, 1.25);
+// Intensities are × π: since r155 three.js uses physical light units, and r147 multiplied by π internally.
+const sunLight = new THREE.DirectionalLight(0xffcf96, 1.25 * Math.PI);
 sunLight.position.copy(SUN_DIR).multiplyScalar(1000);
 scene.add(sunLight);
-scene.add(new THREE.HemisphereLight(0xa9c1e6, 0x6e5a3c, 0.75));
+scene.add(new THREE.HemisphereLight(0xa9c1e6, 0x6e5a3c, 0.75 * Math.PI));
 // the point the camera aims at; moved by the camera controls (chapter 9)
 const controls = { target: new V3() };
 
 /* Vehicle and site figures: the one place every number shown on screen comes from
    (vehicle data pop-up, part inspector, callouts and dimension lines). Approximate public values. */
+const BOOSTER_RINGS = [3, 10, 20];   // Raptors per ring, centre outward; the inner two rings gimbal
 const SPEC = {
   config: 'Starship Block 2 (2025)',
-  booster: { height: 71, engines: 33, gimbal: 13, fixed: 20, prop: '≈3,400 t', gridFins: 4 },
+  booster: {
+    height: 71, rings: BOOSTER_RINGS, engines: BOOSTER_RINGS.reduce((a, b) => a + b),
+    gimbal: BOOSTER_RINGS[0] + BOOSTER_RINGS[1], fixed: BOOSTER_RINGS[2], prop: '≈3,400 t', gridFins: 4,
+  },
   ship: { height: 52, rsl: 3, rvac: 3, prop: '≈1,500 t', tiles: '≈18,000', flaps: 4 },
-  stack: { height: 123, diameter: 9, liftoffMass: '≈5,000 t', thrust: '≈74 MN', payload: '100+ t (SpaceX target)' },
+  stack: { diameter: 9, liftoffMass: '≈5,000 t', thrust: '≈74 MN', payload: '100+ t (SpaceX target)' },
   site: { tower: 146, clamps: 20, table: 21 },
 };
+SPEC.stack.height = SPEC.booster.height + SPEC.ship.height;
 
 /* shared math: easing, colours, and the round Earth the site sits on */
 const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
 const C = hex => new THREE.Color(hex);
+/* Seeded random numbers (mulberry32) for laying out the scene, so scrub, stars and city lights land in the
+   same places on every load. Each feature gets its own seed, so changing one doesn't reshuffle the others.
+   Effects meant to flicker (exhaust, launch shake, hot-stage glow) keep using Math.random. */
+function seededRandom(seed) {
+  return () => {
+    seed = (seed + 0x6D2B79F5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
 
 const EARTH_R_M = 6371000;
 const EC = new V3(0, -EARTH_R_M, 0);                          // Earth's centre in site coordinates
@@ -356,6 +409,37 @@ function keepAboveGround(p, alsoMove) {
   const push = new V3().subVectors(p, EC).normalize().multiplyScalar(2 - a);
   p.add(push); if (alsoMove) alsoMove.add(push);
 }
+
+/* ---------- shared state ----------
+   Everything that more than one chapter reads or writes is declared here, before any chapter uses it,
+   so no function can touch a variable that hasn't been created yet, whatever order things run in. */
+const GM = 3.986e14, T_SEP = 158, T_SECO = 505, ORBIT_H = 200000;   // gravity, staging / cutoff times (s), orbit (m)
+const T_MECO = T_SEP - 5;   // booster main-engine cutoff; hot staging follows (ship lights at T_SEP − 2)
+const F = { state: 'idle', T: -10, alt: 0, vel: 0, vv: 0, vh: 0, down: 0, theta: 0, pitch: 0, staged: false, warp: 1, fired: new Set() };   // flight
+const BST = { pos: new V3(), vel: new V3(), rot: 0, phase: 'stack', burn: false, lb: null, steer: 0, nextSteer: 0 };   // booster after separation
+const armT = { chop: 0, qd: 0, close: 0 }, armS = { chop: 0, qd: 0, close: 0 };   // pad arms: target and current position
+const stackVel = new V3();
+let paused = false, pauseStatus = null;                     // pause, and the status text to restore after it
+let follow = true, followWho = 'ship';                      // camera follows 'ship' or 'booster'
+let fly = null, orbitGoal = null, wasOrbiting = false, retargetPending = false;   // camera moves in progress
+let explodeTarget = 0, explode = 0;                         // stage-separation view: target and current gap (m)
+let showLabels = false, dimsWanted = true;                  // callouts on; dimension lines allowed
+const MAX_FPS = 30;   // frame-rate cap (try 60 for silkier motion, at the cost of a busier graphics chip)
+let calm = false, capped = false;                           // drawing at the 30 fps calm / orbit rate
+
+/* page elements, looked up once */
+const $ = id => document.getElementById(id);
+const ui = {
+  clock: $('clock'), status: $('status'), go: $('goBtn'), pause: $('pauseBtn'), log: $('log'),
+  slow: $('slowBtn'), fast: $('fastBtn'), warpLbl: $('warpLbl'),
+  alt: $('tAlt'), vel: $('tVel'), down: $('tDown'), pitch: $('tPitch'), stage: $('tStage'), phase: $('tPhase'), bar: $('propBar'),
+};
+const followBtn = $('followBtn'), followBstBtn = $('followBstBtn'), explodeBtn = $('explodeBtn'), labelBtn = $('labelBtn');
+const infoPanel = $('info');
+const infoEls = { eb: $('infoEyebrow'), t: $('infoTitle'), b: $('infoBody'), l: $('infoList'), x: $('infoClose') };
+const telemEl = $('telem'), telemBtn = $('telemBtn');
+const specModal = $('specModal'), specBtn = $('specBtn'), specClose = $('specClose');
+const perfEl = $('perf'), perfBtn = $('perfBtn');
 
 
 /* ═══════════════════════════════════════════════════════════════════════════════
@@ -376,6 +460,11 @@ const M = {
   dark:  new THREE.MeshBasicMaterial({ color: 0x020a16, transparent: true, opacity: 0.6, side: THREE.DoubleSide, depthWrite: false, fog: false }),
   hot:   new THREE.MeshBasicMaterial({ color: 0xffb547, transparent: true, opacity: 0.12, side: THREE.DoubleSide, depthWrite: false }),
 };
+
+/* Lines drawn on the ground sit LINE_LIFT metres above it. The renderer uses a logarithmic depth buffer,
+   which writes depth from the shader, and GPUs skip polygonOffset when a shader does that, so lifting is
+   the only way to keep ground lines from flickering into the terrain (0.4 m is enough on phones too). */
+const LINE_LIFT = 0.4;
 
 /* ---------- helpers ---------- */
 const at = (o, x, y, z) => { o.position.set(x, y, z); return o; };
@@ -427,11 +516,16 @@ const bell = (r, h) => new THREE.CylinderGeometry(r * 0.42, r, h, 20, 1, true);
    Super Heavy (origin = base of skirt) and Starship (origin = base).
    ═══════════════════════════════════════════════════════════════════════════════ */
 const R = SPEC.stack.diameter / 2, BH = SPEC.booster.height, SH = SPEC.ship.height, PAD_TOP = SPEC.site.table;
+/* Grid fins: hinge height on the booster and plate thickness. The tower catch (chapter 8) rests the
+   fins on the chopsticks, so CATCH_POS is worked out from these. */
+const FIN_Y = BH - 5.8, FIN_T = 0.7;
 function buildBooster() {
   const g = new THREE.Group();
   const engines = new THREE.Group();
   const nozzles = [];
-  [[3, 0.95, 0.6], [10, 2.42, 0.6], [20, 3.8, 0.55]].forEach(([n, r, br], ri) => {
+  const RING_GEOM = [[0.95, 0.6], [2.42, 0.6], [3.8, 0.55]];   // ring radius, bell radius (m), centre outward
+  SPEC.booster.rings.forEach((n, ri) => {
+    const [r, br] = RING_GEOM[ri];
     for (let i = 0; i < n; i++) {
       const a = i / n * Math.PI * 2 + ri * 0.21;
       const x = Math.cos(a) * r, z = Math.sin(a) * r;
@@ -462,15 +556,16 @@ function buildBooster() {
   g.add(poly([new V3(0, 44, 0), new V3(0, 4, 0)], M.dash)); // methane downcomer
 
   const fins = new THREE.Group(), finHinges = [];
-  for (let k = 0; k < 4; k++) {
+  const nFins = SPEC.booster.gridFins, lt = FIN_T / 2 + 0.01;
+  for (let k = 0; k < nFins; k++) {
     const piv = new THREE.Group();
-    piv.rotation.y = -(Math.PI / 4 + k * Math.PI / 2);
-    piv.position.y = BH - 5.8;
+    piv.rotation.y = -(Math.PI / nFins + k * 2 * Math.PI / nFins);
+    piv.position.y = FIN_Y;
     const hinge = new THREE.Group();   // the fin turns about its radial axis
-    hinge.add(at(part(new THREE.BoxGeometry(4.2, 0.7, 3.4)), R + 2.1, 0, 0));
+    hinge.add(at(part(new THREE.BoxGeometry(4.2, FIN_T, 3.4)), R + 2.1, 0, 0));
     const lat = [];
-    for (let i = 1; i < 6; i++) { const x = R + i * 0.7; lat.push(x, 0.36, -1.7, x, 0.36, 1.7); }
-    for (let i = 1; i < 5; i++) { const z = -1.7 + i * 0.68; lat.push(R, 0.36, z, R + 4.2, 0.36, z); }
+    for (let i = 1; i < 6; i++) { const x = R + i * 0.7; lat.push(x, lt, -1.7, x, lt, 1.7); }
+    for (let i = 1; i < 5; i++) { const z = -1.7 + i * 0.68; lat.push(R, lt, z, R + 4.2, lt, z); }
     hinge.add(segs(lat, M.mid));
     piv.add(hinge); finHinges.push(hinge);
     piv.add(at(part(new THREE.BoxGeometry(0.8, 1.6, 1.6), { fill: M.fillS }), R + 0.2, -0.2, 0));
@@ -479,16 +574,20 @@ function buildBooster() {
   tag(fins, 'fins');
   g.add(fins);
   tag(g, 'booster');
-  g.userData = { nozzles, inner13: nozzles.slice(0, 13), center3: nozzles.slice(0, 3), fins: finHinges };
+  const rings = SPEC.booster.rings;   // nozzles were added centre ring first
+  g.userData = { nozzles, inner: nozzles.slice(0, SPEC.booster.gimbal), center: nozzles.slice(0, rings[0]), fins: finHinges };
   return g;
 }
 
 /* ---------- Starship upper stage (origin = base) ---------- */
+// lengths along the ship: engine skirt, tank barrel, nose cone; they add up to SPEC.ship.height
+const SKIRT = 3, NOSE = 16, BARREL = SH - SKIRT - NOSE, NOSE_Y = SKIRT + BARREL;
+const noseR = y => R * Math.pow(Math.max(0, 1 - Math.pow(y / NOSE, 2.1)), 0.55);   // radius y metres up the nose
 function noseProfile(scale = 1) {
   const pts = [];
   for (let i = 0; i <= 24; i++) {
-    const y = i / 24 * 16;
-    let r = R * Math.pow(Math.max(0, 1 - Math.pow(y / 16, 2.1)), 0.55) * scale;
+    const y = i / 24 * NOSE;
+    let r = noseR(y) * scale;
     if (i === 24) r = 0.05;
     pts.push(new THREE.Vector2(Math.max(r, 0.05), y));
   }
@@ -502,35 +601,35 @@ function flapGeo(root, span, tip, sweep) {
 function buildShip() {
   const g = new THREE.Group();
   const engines = new THREE.Group(), nozzles = [];
-  for (let i = 0; i < 3; i++) {
-    const a = i / 3 * Math.PI * 2;
+  const { rsl, rvac } = SPEC.ship;
+  for (let i = 0; i < rsl; i++) {             // sea-level Raptors on an inner ring
+    const a = i / rsl * Math.PI * 2;
     const x = Math.cos(a) * 1.1, z = Math.sin(a) * 1.1;
     engines.add(at(part(bell(0.65, 1.6), { thresh: 40 }), x, 0.8, z));
     nozzles.push(new V3(x, 0, z));
-    const b = a + Math.PI / 3, xv = Math.cos(b) * 3.05, zv = Math.sin(b) * 3.05;
+  }
+  for (let i = 0; i < rvac; i++) {            // vacuum Raptors outside them, in the gaps
+    const b = (i + 0.5) / rvac * Math.PI * 2, xv = Math.cos(b) * 3.05, zv = Math.sin(b) * 3.05;
     engines.add(at(part(bell(1.2, 2.8), { thresh: 40, line: M.mid }), xv, 1.4, zv));
     nozzles.push(new V3(xv, 0, zv));
   }
   tag(engines, 'shipEngines');
   g.add(engines);
 
-  g.add(at(part(new THREE.CylinderGeometry(R, R, 3, 64, 1, true)), 0, 1.5, 0));
-  g.add(at(part(new THREE.CylinderGeometry(R, R, 33, 64, 1, true)), 0, 3 + 16.5, 0));
-  g.add(at(part(new THREE.LatheGeometry(noseProfile(), 64), { thresh: 35 }), 0, 36, 0));
-  [1, 3.5, 6, 8.5, 11, 13.5].forEach(y => {
-    const r = R * Math.pow(Math.max(0, 1 - Math.pow(y / 16, 2.1)), 0.55);
-    g.add(loop(r + 0.01, 36 + y, 64, M.faint));
-  });
-  for (let y = 6; y < 36; y += 4.4) g.add(loop(R + 0.01, y, 72, M.faint));
+  g.add(at(part(new THREE.CylinderGeometry(R, R, SKIRT, 64, 1, true)), 0, SKIRT / 2, 0));
+  g.add(at(part(new THREE.CylinderGeometry(R, R, BARREL, 64, 1, true)), 0, SKIRT + BARREL / 2, 0));
+  g.add(at(part(new THREE.LatheGeometry(noseProfile(), 64), { thresh: 35 }), 0, NOSE_Y, 0));
+  for (let y = 1; y < NOSE - 2; y += 2.5) g.add(loop(noseR(y) + 0.01, NOSE_Y + y, 64, M.faint));
+  for (let y = 6; y < NOSE_Y; y += 4.4) g.add(loop(R + 0.01, y, 72, M.faint));
 
   /* heat shield: windward half, tile mesh */
   const shield = new THREE.Group();
-  const sh1 = new THREE.CylinderGeometry(R + 0.06, R + 0.06, 33, 22, 16, true, -Math.PI / 2, Math.PI);
-  shield.add(at(new THREE.Mesh(sh1, M.dark), 0, 19.5, 0));
-  shield.add(at(new THREE.LineSegments(new THREE.WireframeGeometry(sh1), M.tile), 0, 19.5, 0));
+  const sh1 = new THREE.CylinderGeometry(R + 0.06, R + 0.06, BARREL, 22, 16, true, -Math.PI / 2, Math.PI);
+  shield.add(at(new THREE.Mesh(sh1, M.dark), 0, SKIRT + BARREL / 2, 0));
+  shield.add(at(new THREE.LineSegments(new THREE.WireframeGeometry(sh1), M.tile), 0, SKIRT + BARREL / 2, 0));
   const sh2 = new THREE.LatheGeometry(noseProfile(1.014), 22, -Math.PI / 2, Math.PI);
-  shield.add(at(new THREE.Mesh(sh2, M.dark), 0, 36, 0));
-  shield.add(at(new THREE.LineSegments(new THREE.WireframeGeometry(sh2), M.tile), 0, 36, 0));
+  shield.add(at(new THREE.Mesh(sh2, M.dark), 0, NOSE_Y, 0));
+  shield.add(at(new THREE.LineSegments(new THREE.WireframeGeometry(sh2), M.tile), 0, NOSE_Y, 0));
   tag(shield, 'shield');
   g.add(shield);
 
@@ -539,7 +638,7 @@ function buildShip() {
     const aft = new THREE.Group(); aft.rotation.y = side > 0 ? 0 : Math.PI;
     aft.add(at(part(flapGeo(10, 4.2, 6.5, 2.5)), R - 0.1, 3.5, 0)); flaps.add(aft);
     const fwd = new THREE.Group(); fwd.rotation.y = side > 0 ? 0 : Math.PI;
-    const ff = at(part(flapGeo(7, 3, 4, 2.4)), R * 0.9, 36.5, 0); ff.rotation.z = -0.12;
+    const ff = at(part(flapGeo(7, 3, 4, 2.4)), R * 0.9, NOSE_Y + 0.5, 0); ff.rotation.z = -0.12;
     fwd.add(ff); flaps.add(fwd);
   });
   tag(flaps, 'flaps');
@@ -548,7 +647,7 @@ function buildShip() {
   g.add(dome(R - 0.35, 2.2, 4.5, -1));
   g.add(dome(R - 0.35, 2.2, 15, 1));
   g.add(dome(R - 0.35, 2.2, 27, 1));
-  g.add(dome(1.6, 1.4, 33, -1)); // header tank
+  g.add(dome(1.6, 1.4, NOSE_Y - 3, -1)); // header tank
   tag(g, 'ship');
   g.userData = { nozzles };
   return g;
@@ -575,8 +674,8 @@ function buildOLM() {
     [3, 11].forEach(y => br.push(Math.cos(a) * 8.6, y, Math.sin(a) * 8.6, Math.cos(b) * 8.6, y + 6, Math.sin(b) * 8.6));
   }
   g.add(segs(br, M.dim));
-  for (let i = 0; i < 20; i++) {
-    const a = i / 20 * Math.PI * 2;
+  for (let i = 0; i < SPEC.site.clamps; i++) {   // hold-down clamps
+    const a = i / SPEC.site.clamps * Math.PI * 2;
     const c = at(part(new THREE.BoxGeometry(1.1, 1.2, 0.7), { fill: M.fillS, thresh: 10 }), Math.cos(a) * 6.3, PAD_TOP + 0.6, Math.sin(a) * 6.3);
     c.rotation.y = -a; g.add(c);
   }
@@ -592,7 +691,10 @@ function buildOLM() {
 }
 
 /* ---------- integration tower + chopsticks ---------- */
-const TX = -30, TS = 6, TH = 146, CH = 84;
+const TX = -30, TS = 6, TH = SPEC.site.tower;   // tower x position, half-width, height
+/* Chopsticks: the carriage rides at CH and lifts CARRIAGE_LIFT for launch; each arm hangs ARM_Y below the
+   carriage centre and is ARM_H tall. The tower catch (chapter 8) depends on all of these. */
+const CH = 84, CARRIAGE_LIFT = 10, ARM_LEN = 33, ARM_H = 2.6, ARM_W = 1.8, ARM_Y = -1.5;
 const arms = { left: null, right: null, qd: null, carriage: null };
 function buildTower() {
   const g = new THREE.Group(); g.position.x = TX;
@@ -626,8 +728,8 @@ function buildTower() {
     a.add(segs(t, M.dim));
     return a;
   };
-  arms.left = mkArm(33, 2.6, 1.8); at(arms.left, TS, -1.5, R + 1.3); car.add(arms.left);
-  arms.right = mkArm(33, 2.6, 1.8); at(arms.right, TS, -1.5, -(R + 1.3)); car.add(arms.right);
+  arms.left = mkArm(ARM_LEN, ARM_H, ARM_W); at(arms.left, TS, ARM_Y, R + 1.3); car.add(arms.left);
+  arms.right = mkArm(ARM_LEN, ARM_H, ARM_W); at(arms.right, TS, ARM_Y, -(R + 1.3)); car.add(arms.right);
   tag(car, 'chop');
   g.add(car);
 
@@ -651,7 +753,7 @@ function buildFarm() {
     const t = part(new THREE.CylinderGeometry(3.6, 3.6, 34, 40, 1, false), { thresh: 30 });
     t.rotation.z = Math.PI / 2; at(t, 0, 4.2, 24 + k * 9); g.add(t);
   }
-  g.add(poly([new V3(-24, .2, -16), new V3(24, .2, -16), new V3(24, .2, 34), new V3(-24, .2, 34)], M.dim, true));
+  g.add(poly([new V3(-24, LINE_LIFT, -16), new V3(24, LINE_LIFT, -16), new V3(24, LINE_LIFT, 34), new V3(-24, LINE_LIFT, 34)], M.dim, true));
   tag(g, 'farm');
   return g;
 }
@@ -661,17 +763,17 @@ function buildFarm() {
 function buildGround() {
   const g = new THREE.Group();
   const fine = new THREE.GridHelper(600, 60, 0x7cc4f2, 0x7cc4f2);
-  fine.material.transparent = true; fine.material.opacity = 0.3; fine.position.y = 0.4; g.add(fine);   // 0.4 m up: no z-fighting with the pad on phones
-  const s = 55;
-  g.add(poly([new V3(-s, .45, -s), new V3(s, .45, -s), new V3(s, .45, s), new V3(-s, .45, s)], M.mid, true));
+  fine.material.transparent = true; fine.material.opacity = 0.3; fine.position.y = LINE_LIFT; g.add(fine);
+  const s = 55, y = LINE_LIFT;   // small extra steps keep overlapping lines apart
+  g.add(poly([new V3(-s, y + .05, -s), new V3(s, y + .05, -s), new V3(s, y + .05, s), new V3(-s, y + .05, s)], M.mid, true));
   const hat = [];
   for (let c = -2 * s + 6; c < 2 * s; c += 7) {
     const x0 = Math.max(-s, -s - c), x1 = Math.min(s, s - c);
-    if (x1 > x0) hat.push(x0, .42, x0 + c, x1, .42, x1 + c);
+    if (x1 > x0) hat.push(x0, y + .02, x0 + c, x1, y + .02, x1 + c);
   }
   g.add(segs(hat, M.faint));
-  [150, 300].forEach(r => g.add(loop(r, .5, 160, M.dashB)));
-  g.add(poly([new V3(14, .6, -12), new V3(14, .6, -60), new V3(71, .6, -60)], M.acc)); // propellant line
+  [150, 300].forEach(r => g.add(loop(r, y + .1, 160, M.dashB)));
+  g.add(poly([new V3(14, y + .2, -12), new V3(14, y + .2, -60), new V3(71, y + .2, -60)], M.acc)); // propellant line
   g.add(segs([0, 1.5, -700, 0, 1.5, -640, -8, 1.5, -655, 0, 1.5, -700, 8, 1.5, -655, 0, 1.5, -700], M.line)); // north arrow
   return g;
 }
@@ -740,7 +842,7 @@ pickables.length = 0;
 scene.traverse(o => { if (o.isMesh && o.userData.key) pickables.push(o); });
 
 /* radar pulse ring */
-const pulse = loop(1, .5, 96, new THREE.LineBasicMaterial({ color: 0xffb547, transparent: true, opacity: .5 }));
+const pulse = loop(1, LINE_LIFT + .1, 96, new THREE.LineBasicMaterial({ color: 0xffb547, transparent: true, opacity: .5 }));
 scene.add(pulse);
 
 
@@ -762,7 +864,12 @@ function vnoise(x, y) {
 function fbm(x, y, o = 4) { let s = 0, a = 0.5; for (let i = 0; i < o; i++) { s += a * vnoise(x, y); x *= 2.03; y *= 2.03; a *= 0.5; } return s; }
 
 const WATER_Y = -1.0;
-const SHORE = z => 650 + 45 * Math.sin(z / 900) + 18 * Math.sin(z / 230 + 1.3);   // shoreline runs N–S, east of the pad
+/* Shoreline: runs N–S, east of the pad. The numbers live only here; SHORE() serves the JS side and
+   SHORE_GLSL hands the same curve to the water shader, so the foam line always sits on the beach. */
+const SHORE_K = { x: 650, a1: 45, l1: 900, a2: 18, l2: 230, ph2: 1.3 };   // metres east, then two sine wiggles
+const SHORE = z => SHORE_K.x + SHORE_K.a1 * Math.sin(z / SHORE_K.l1) + SHORE_K.a2 * Math.sin(z / SHORE_K.l2 + SHORE_K.ph2);
+const glf = n => (Number.isInteger(n) ? n.toFixed(1) : String(n));   // JS number → GLSL float literal
+const SHORE_GLSL = `float shoreX(float z) { return ${glf(SHORE_K.x)} + ${glf(SHORE_K.a1)} * sin(z / ${glf(SHORE_K.l1)}) + ${glf(SHORE_K.a2)} * sin(z / ${glf(SHORE_K.l2)} + ${glf(SHORE_K.ph2)}); }\n`;
 const ROAD_Z = x => 150 + 50 * Math.sin(x / 2100);                                 // Highway 4 from the west to the beach
 const ROAD_END = SHORE(ROAD_Z(600)) - 70;
 function groundH(x, z) {
@@ -893,7 +1000,7 @@ const waterMat = new THREE.ShaderMaterial({
       #include <logdepthbuf_vertex>
       #include <fog_vertex>
     }`,
-  fragmentShader: FADE_FRAG + `#include <logdepthbuf_pars_fragment>
+  fragmentShader: FADE_FRAG + SHORE_GLSL + `#include <logdepthbuf_pars_fragment>
     #include <fog_pars_fragment>
     uniform float uTime; uniform vec3 uSun, uDeep, uShallow, uSky, uSunCol;
     varying vec3 vW;
@@ -930,8 +1037,7 @@ const waterMat = new THREE.ShaderMaterial({
       float rs = max(dot(reflect(-V, n), uSun), 0.0);
       col += uSunCol * (pow(rs, 700.0) * 5.0 + pow(rs, 60.0) * 0.35);       // crisp glints + soft sheen
       col = mix(col, vec3(0.92, 0.94, 0.95), smoothstep(0.78, 0.95, crest / 2.6) * 0.3 * (1.0 - smoothstep(800.0, 3000.0, dist)));
-      float shore = 650.0 + 45.0*sin(vW.z/900.0) + 18.0*sin(vW.z/230.0 + 1.3);
-      float d = vW.x - shore;
+      float d = vW.x - shoreX(vW.z);   // metres past the shoreline (same curve as SHORE() in JS)
       col = mix(uShallow, col, smoothstep(-20.0, 140.0, d));
       float foam = smoothstep(0.78, 1.0, sin(d*0.16 + t*1.5 + sin(vW.z*0.017)*2.0)) * (1.0 - smoothstep(5.0, 80.0, d)) * step(-6.0, d);
       foam = max(foam, (1.0 - smoothstep(-6.0, 4.0, abs(d + 1.0))) * (0.55 + 0.45*sin(t*1.5 + vW.z*0.05)));
@@ -950,27 +1056,28 @@ function buildScrub() {
   const COUNT = 1800, mesh = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(1, 0), bushMat, COUNT);
   const m = new THREE.Matrix4(), q = new THREE.Quaternion(), s = new V3(), p = new V3(), c = new THREE.Color();
   const greens = [C(0x56603a), C(0x67703f), C(0x7a7448), C(0x4d5735)];
+  const rnd = seededRandom(1);
   let k = 0;
   for (let tries = 0; k < COUNT && tries < COUNT * 6; tries++) {
-    const r = 430 + Math.pow(Math.random(), 1.8) * 4800, a = Math.random() * Math.PI * 2;
+    const r = 430 + Math.pow(rnd(), 1.8) * 4800, a = rnd() * Math.PI * 2;
     const x = 20 + Math.cos(a) * r, z = -20 + Math.sin(a) * r, d = x - SHORE(z);
-    if (d > -100 || (d > -290 && Math.random() < 0.6)) continue;
+    if (d > -100 || (d > -290 && rnd() < 0.6)) continue;
     if (Math.abs(z - ROAD_Z(x)) < 14) continue;
     const h = groundH(x, z);
     if (h < -0.7) continue;
-    const sc = 1.1 + Math.random() * 2.6;
-    s.set(sc * (0.8 + Math.random() * 0.5), sc * 0.55, sc * (0.8 + Math.random() * 0.5));
-    q.setFromAxisAngle(new V3(0, 1, 0), Math.random() * 6.28);
+    const sc = 1.1 + rnd() * 2.6;
+    s.set(sc * (0.8 + rnd() * 0.5), sc * 0.55, sc * (0.8 + rnd() * 0.5));
+    q.setFromAxisAngle(new V3(0, 1, 0), rnd() * 6.28);
     p.set(x, h - drop(x, z) + s.y * 0.75 + 0.3, z);
     mesh.setMatrixAt(k, m.compose(p, q, s));
-    mesh.setColorAt(k, c.copy(greens[(Math.random() * greens.length) | 0]).multiplyScalar(0.85 + Math.random() * 0.3));
+    mesh.setColorAt(k, c.copy(greens[(rnd() * greens.length) | 0]).multiplyScalar(0.85 + rnd() * 0.3));
     k++;
   }
   mesh.count = k;
   return mesh;
 }
 
-const roadMat = withFade(new THREE.MeshLambertMaterial({ color: 0x55524c, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }));
+const roadMat = withFade(new THREE.MeshLambertMaterial({ color: 0x55524c }));   // lifted 0.25 m in buildRoad (polygonOffset has no effect here, see LINE_LIFT)
 function buildRoad() {
   const xs = [];
   for (let x = -LAND_R; x < ROAD_END; x += Math.min(300, Math.max(6, Math.abs(x) * 0.02))) xs.push(x);
@@ -1034,9 +1141,9 @@ sky.renderOrder = -2; sky.frustumCulled = false;
 earthScene.add(sky);
 
 const starGeo = new THREE.BufferGeometry();
-const sp = new Float32Array(2500 * 3);
+const sp = new Float32Array(2500 * 3), rndStar = seededRandom(2);
 for (let i = 0; i < 2500; i++) {
-  const u = Math.random() * 2 - 1, t = Math.random() * Math.PI * 2, r = 40000;
+  const u = rndStar() * 2 - 1, t = rndStar() * Math.PI * 2, r = 40000;
   sp.set([Math.sqrt(1 - u * u) * Math.cos(t) * r, u * r, Math.sqrt(1 - u * u) * Math.sin(t) * r], i * 3);
 }
 starGeo.setAttribute('position', new THREE.BufferAttribute(sp, 3));
@@ -1122,28 +1229,29 @@ const coastMat = new THREE.LineBasicMaterial({ color: 0x9fd2f5, transparent: tru
 globe.add(segs(coastV, coastMat));
 
 // city lights, clustered around real cities and only shown on the night side
+let lightsMat;   // created in the block below; its opacity and point size are updated later
 const CITIES = [[29.76,-95.37,3],[29.42,-98.49,2],[32.78,-96.8,3],[30.27,-97.74,2],[27.8,-97.4,1],[25.9,-97.5,1],[26.2,-98.23,1],[25.67,-100.31,3],[19.43,-99.13,4],[20.67,-103.35,2.5],[19.04,-98.2,1.5],[19.17,-96.13,1],[22.25,-97.86,1],[20.97,-89.62,1],[21.16,-86.85,1],[29.95,-90.07,1.5],[30.45,-91.15,1],[30.69,-88.04,.8],[27.95,-82.46,2],[25.76,-80.19,3],[28.54,-81.38,2],[30.33,-81.66,1.5],[33.75,-84.39,3],[35.15,-90.05,1.5],[35.47,-97.52,1.5],[39.74,-104.99,2],[33.45,-112.07,2.5],[35.08,-106.65,1],[31.76,-106.49,1.5],[28.63,-106.07,1],[34.05,-118.24,4],[32.72,-117.16,2],[37.77,-122.42,3],[36.17,-115.14,1.5],[47.61,-122.33,2],[41.88,-87.63,4],[42.33,-83.05,2],[38.63,-90.2,2],[39.1,-94.58,1.5],[44.98,-93.27,2],[36.16,-86.78,1.5],[35.23,-80.84,1.5],[38.9,-77.04,3],[40.71,-74.01,5],[39.95,-75.17,3],[42.36,-71.06,2.5],[43.65,-79.38,3],[45.5,-73.57,2],[23.11,-82.37,1.5],[18.49,-69.93,1],[18.47,-66.11,1],[14.63,-90.51,1.5],[13.69,-89.22,1],[8.98,-79.52,1],[4.71,-74.07,3],[10.48,-66.9,2],[6.24,-75.58,1.5],[-12.05,-77.04,3],[-0.18,-78.47,1],[-23.55,-46.63,5],[-22.91,-43.17,3],[-34.6,-58.38,4],[-33.45,-70.67,2.5],[51.5,-0.13,4],[48.86,2.35,3.5],[40.42,-3.7,2.5],[38.72,-9.14,1.5],[33.57,-7.59,1.5],[6.52,3.38,2.5],[14.72,-17.47,1]];
 {
-  const lp = [], ls = [];
-  const gauss = () => { let s = 0; for (let i = 0; i < 4; i++) s += Math.random(); return (s - 2) / 0.58; };
+  const lp = [], ls = [], rnd = seededRandom(3);
+  const gauss = () => { let s = 0; for (let i = 0; i < 4; i++) s += rnd(); return (s - 2) / 0.58; };
   for (const [la, lo, w] of CITIES) {
     const n = Math.round(w * 55), sig = 0.12 + 0.1 * w;
     for (let i = 0; i < n; i++) {
       const lat = la + gauss() * sig, lon = lo + gauss() * sig / Math.cos(la * D2R);
       if (!isLand(lat, lon)) continue;
       const p = geoP(lat, lon, RE + 5); lp.push(p.x, p.y, p.z);
-      ls.push(Math.random() < 0.12 ? 3.2 : 1.4 + Math.random() * 1.2);
+      ls.push(rnd() < 0.12 ? 3.2 : 1.4 + rnd() * 1.2);
     }
   }
   for (let i = 0; i < 4500; i++) { // rural scatter across the Americas
-    const lat = -40 + Math.random() * 95, lon = -125 + Math.random() * 90;
-    if (!isLand(lat, lon) || Math.random() < 0.35) continue;
-    const p = geoP(lat, lon, RE + 5); lp.push(p.x, p.y, p.z); ls.push(0.9 + Math.random() * 0.6);
+    const lat = -40 + rnd() * 95, lon = -125 + rnd() * 90;
+    if (!isLand(lat, lon) || rnd() < 0.35) continue;
+    const p = geoP(lat, lon, RE + 5); lp.push(p.x, p.y, p.z); ls.push(0.9 + rnd() * 0.6);
   }
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(lp, 3));
   g.setAttribute('aSize', new THREE.Float32BufferAttribute(ls, 1));
-  var lightsMat = new THREE.ShaderMaterial({
+  lightsMat = new THREE.ShaderMaterial({
     transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
     uniforms: { uSun: { value: SUN_DIR }, uOpacity: { value: 0 }, uPx: { value: 1 } },
     vertexShader: `#include <common>
@@ -1316,15 +1424,15 @@ function updateParticles(dt) {
 const _carryS = new V3(), _carryB = new V3();
 function updateEngines(dt) {
   const ud = booster.userData, k = dt * F.warp;
-  if (F.state === 'count' && F.T > -3 || F.state === 'flight' && F.T < T_MECO) {           // full 33-engine plume
+  if (F.state === 'count' && F.T > -3 || F.state === 'flight' && F.T < T_MECO) {           // all booster engines
     const ramp = F.state === 'count' ? Math.min(1, (F.T + 3) / 2.4) : 1;
     emit(booster, ud.nozzles, Math.round(630 * dt * ramp), 95, 2.2, F.state === 'flight' ? _carryS.copy(stackVel).multiplyScalar(k) : null, F.alt);
-  } else if (F.state === 'flight' && F.T < T_SEP) {                                          // hot staging: center 3 only
-    emit(booster, ud.center3, Math.round(120 * dt), 90, 2.0, _carryS.copy(stackVel).multiplyScalar(k), F.alt);
+  } else if (F.state === 'flight' && F.T < T_SEP) {                                          // hot staging: centre ring only
+    emit(booster, ud.center, Math.round(120 * dt), 90, 2.0, _carryS.copy(stackVel).multiplyScalar(k), F.alt);
   }
   if (F.state !== 'idle' && F.staged && BST.burn) {                                           // boostback / landing burn
-    const late = BST.phase === 'landing' && BST.lb && (F.T - BST.lb.t0) / BST.lb.D > 0.6;    // landing burn ends on the center 3
-    emit(booster, late ? ud.center3 : ud.inner13, Math.round((late ? 90 : 160) * dt), 80, 2.6, _carryB.copy(BST.vel).multiplyScalar(k), altOf(BST.pos));
+    const late = BST.phase === 'landing' && BST.lb && (F.T - BST.lb.t0) / BST.lb.D > 0.6;    // landing burn ends on the centre ring
+    emit(booster, late ? ud.center : ud.inner, Math.round((late ? 90 : 160) * dt), 80, 2.6, _carryB.copy(BST.vel).multiplyScalar(k), altOf(BST.pos));
   }
   if (F.state === 'flight' && F.T >= T_SEP - 2) emit(ship, ship.userData.nozzles, Math.round(260 * dt), 90, 2.4, _carryS.copy(stackVel).multiplyScalar(k), F.alt);
   if (dt > 0) M.hot.opacity = (F.T > T_SEP - 2.5 && F.T < T_SEP + 2) ? 0.5 + Math.random() * 0.3 : 0.12;   // hot-stage ring glow (steady while paused)
@@ -1338,11 +1446,8 @@ function updateEngines(dt) {
 /* Ship: scripted ascent (altitude and horizontal speed against time) flown over a round Earth,
    ending in a circular 200 km orbit. Booster: gravity + drag, a guided boostback burn, then a
    landing burn that steers it onto the chopsticks. */
-const GM = 3.986e14, T_SEP = 158, T_SECO = 505, ORBIT_H = 200000;
-const T_MECO = T_SEP - 5;   // booster main-engine cutoff; hot staging follows (ship lights at T_SEP − 2)
 const V_ORB = Math.sqrt(GM / (EARTH_R_M + ORBIT_H));
 const ORBIT_MIN = 2 * Math.PI * (EARTH_R_M + ORBIT_H) / V_ORB / 60;
-const clamp01 = x => Math.min(1, Math.max(0, x));
 /* Ascent timeline, shaped after real test flights (Flight 5): liftoff at ~0.45 g, tower clear ~T+8 s,
    Max-Q ~T+60 s at ~11 km, staging ~65 km at ~1.5 km/s, engine cutoff into a 200 km orbit at T+8:25.
    Vertical and horizontal speed are given as knots (time s, m/s) joined by monotone curves; altitude is
@@ -1373,19 +1478,9 @@ const ascentAlt = t => {   // blend between table entries so the climb is smooth
   const f = Math.max(0, t / ALT_DT), i = Math.min(ALT_TAB.length - 2, Math.floor(f));
   return (ALT_TAB[i] + (ALT_TAB[i + 1] - ALT_TAB[i]) * Math.min(1, f - i)) * ALT_K;
 };
-// booster base height when its grid fins rest on the closed chopsticks
-const CATCH_POS = new V3(0, (CH + 10) - 1.5 + 1.3 - (BH - 5.8 - 0.35), 0);
+// booster base height when the underside of its grid fins rests on top of the raised, closed chopsticks
+const CATCH_POS = new V3(0, (CH + CARRIAGE_LIFT + ARM_Y + ARM_H / 2) - (FIN_Y - FIN_T / 2), 0);
 const Y_LB = 3000;   // landing-burn start altitude
-const F = { state: 'idle', T: -10, alt: 0, vel: 0, vv: 0, vh: 0, down: 0, theta: 0, pitch: 0, staged: false, warp: 1, fired: new Set() };
-const BST = { pos: new V3(), vel: new V3(), rot: 0, phase: 'stack', burn: false, lb: null, steer: 0, nextSteer: 0 };
-const armT = { chop: 0, qd: 0, close: 0 }, armS = { chop: 0, qd: 0, close: 0 };
-const stackVel = new V3();
-const ui = {
-  clock: document.getElementById('clock'), status: document.getElementById('status'), go: document.getElementById('goBtn'),
-  slow: document.getElementById('slowBtn'), fast: document.getElementById('fastBtn'), warpLbl: document.getElementById('warpLbl'), pause: document.getElementById('pauseBtn'), log: document.getElementById('log'),
-  alt: document.getElementById('tAlt'), vel: document.getElementById('tVel'), down: document.getElementById('tDown'),
-  pitch: document.getElementById('tPitch'), stage: document.getElementById('tStage'), phase: document.getElementById('tPhase'), bar: document.getElementById('propBar'),
-};
 const fmtT = t => {
   const s = Math.abs(Math.round(t));
   const p = n => String(n).padStart(2, '0');
@@ -1404,13 +1499,13 @@ const EVENTS = [
   [-10, () => { log('Autosequence start'); setStatus('Terminal count', 'warn'); }],
   [-8, () => { armT.qd = 1; log('Ship QD arm retract'); }],
   [-6, () => { armT.chop = 1; log('Chopsticks to launch position'); }],
-  [-3, () => { log('Raptor startup · 33 engines'); setPhase('Ignition'); }],
+  [-3, () => { log(`Raptor startup · ${SPEC.booster.engines} engines`); setPhase('Ignition'); }],
   [-0.6, () => log('Full thrust · clamps release')],
   [0, () => { log('LIFTOFF'); setStatus('Vehicle in flight', 'go'); setPhase('Ascent', 'stage 1'); setWarp(1); }],
   [8, () => log('Tower clear')],
   [60, () => { log('Max-Q · peak aero pressure'); setPhase('Max-Q'); }],
   [78, () => setPhase('Ascent', 'stage 1')],
-  [T_MECO, () => { log('MECO · 30 engines off, center 3 running'); setPhase('MECO'); }],
+  [T_MECO, () => { log(`MECO · ${SPEC.booster.engines - SPEC.booster.rings[0]} engines off, center ${SPEC.booster.rings[0]} running`); setPhase('MECO'); }],
   [T_SEP - 2, () => { log('Hot staging · ship ignition'); setPhase('Hot staging'); }],
   [T_SEP, () => { stageSep(); log('Stage separation · Follow booster to watch the catch'); ui.stage.innerHTML = '2<small>ship</small>'; setPhase('Ascent', 'stage 2'); }],
   [T_SECO, () => { log('SECO · orbit insertion'); setPhase('Orbit', `${ORBIT_H / 1000} km`); setStatus('In orbit', 'go'); F.state = 'done'; showMissionCard(); }],
@@ -1564,7 +1659,6 @@ ui.go.addEventListener('click', () => {
     setStatus('Hold · vehicle safed'); setPhase('Pad');
   } else resetPad();
 });
-let paused = false;
 function setPaused(on) {
   paused = on;
   ui.pause.textContent = on ? 'Resume' : 'Pause';
@@ -1573,7 +1667,6 @@ function setPaused(on) {
   if (on) { pauseStatus = [ui.status.textContent, ui.status.className]; setStatus('Paused', 'warn'); }
   else if (pauseStatus) { ui.status.textContent = pauseStatus[0]; ui.status.className = pauseStatus[1]; pauseStatus = null; }
 }
-let pauseStatus = null;
 ui.pause.addEventListener('click', () => setPaused(!paused));
 addEventListener('keydown', e => {
   if (e.key.toLowerCase() === 'p' && !ui.pause.disabled && !e.ctrlKey && !e.metaKey) setPaused(!paused);
@@ -1615,7 +1708,7 @@ function animateHardware(dt) {
   armS.close += (armT.close - armS.close) * (1 - Math.exp(-dt * F.warp * 3));
   const open = armS.chop * (1 - armS.close) * 0.95;   // chopsticks swing open for launch, close on the booster
   arms.left.rotation.y = -open; arms.right.rotation.y = open;
-  arms.carriage.position.y = CH + armS.chop * 10;
+  arms.carriage.position.y = CH + armS.chop * CARRIAGE_LIFT;
   arms.qd.rotation.y = armS.qd * 1.45;
   explode += (explodeTarget - explode) * (1 - Math.exp(-dt * 3));
   ship.position.y = BH + explode;
@@ -1638,15 +1731,14 @@ const _dir = new V3(), followPt = new V3();
    The offset lives in the vehicle's local frame (local "up" = away from Earth's centre), so the
    view stays upright as the ship travels around the planet. */
 const orbitOff = new V3(-160, -25, 185), centerLag = new V3(), posLag = new V3(), _wOff = new V3();
-let orbitGoal = null, wasOrbiting = false, retargetPending = false;
 const orbiting = () => follow && F.state !== 'idle' && (followWho === 'ship' || F.staged);
 const rocketPoint = () => followWho === 'booster' && F.staged
   ? booster.localToWorld(followPt.set(0, BH * 0.55, 0))
   : stack.localToWorld(followPt.set(0, F.staged ? BH + 26 : 60, 0));
 const frameAngle = p => Math.atan2(p.x, p.y + EARTH_R_M);
+const ZAXIS = new V3(0, 0, 1);
 const toWorldOff = (off, tgt, out) => out.copy(off).applyAxisAngle(ZAXIS, -frameAngle(tgt));
 const toLocalOff = (w, tgt, out) => out.copy(w).applyAxisAngle(ZAXIS, frameAngle(tgt));
-const ZAXIS = new V3(0, 0, 1);
 function orbit(dx, dy) {
   const r = orbitOff.length() || 1;
   let theta = Math.atan2(orbitOff.x, orbitOff.z), phi = Math.acos(Math.max(-1, Math.min(1, orbitOff.y / r)));
@@ -1687,7 +1779,7 @@ const cv = renderer.domElement;
 cv.addEventListener('pointerdown', e => {
   if (e.pointerType === 'mouse' && e.button !== 0) return;
   pointers.set(e.pointerId, [e.clientX, e.clientY]);
-  try { cv.setPointerCapture(e.pointerId); } catch (_) {}
+  try { cv.setPointerCapture(e.pointerId); } catch { /* pointer already gone */ }
   downAt = pointers.size === 1 ? [e.clientX, e.clientY] : null;
   if (pointers.size === 2) { const [a, b] = [...pointers.values()]; pinchD = Math.hypot(a[0] - b[0], a[1] - b[1]); }
   cv.classList.add('dragging');
@@ -1736,7 +1828,6 @@ const VIEWS = {
   engines:  [new V3(17, 7, 19), new V3(0, PAD_TOP - 1, 0)],
   tower:    [new V3(-62, 150, 72), new V3(-18, 110, 0)],
 };
-let fly = null;
 function flyTo(pos, target, dur = 1.4) {
   const narrow = innerWidth / innerHeight < 0.85 ? 1.55 : 1;
   const p = target.clone().add(pos.clone().sub(target).multiplyScalar(narrow));
@@ -1756,8 +1847,6 @@ document.querySelectorAll('#viewBtns button').forEach(b => b.addEventListener('c
 
 
 /* ---- follow ship / booster ---- */
-let follow = true, followWho = 'ship';
-const followBtn = document.getElementById('followBtn'), followBstBtn = document.getElementById('followBstBtn');
 function setFollow(on, who = followWho) {
   if (on && follow && who !== followWho) retargetPending = true;
   follow = on; followWho = who;
@@ -1779,6 +1868,8 @@ const MOVE_KEYS = ['w', 'a', 's', 'd', 'q', 'e', 'arrowup', 'arrowdown', 'arrowl
 addEventListener('keydown', e => {
   const k = e.key.toLowerCase();
   if (!MOVE_KEYS.includes(k) || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (!specModal.hidden) return;                                              // the data sheet is open: keys are its own
+  if (k.startsWith('arrow') && e.target.closest?.('.info, .modal')) return;  // arrows scroll the inspector instead
   keys.add(k);
   if (k !== 'shift') e.preventDefault();
 });
@@ -1864,17 +1955,17 @@ const fin45 = Math.SQRT1_2 * (R + 4);
 addLabel(booster, new V3(R, 30, 0), 'Super Heavy', `Booster · ${SPEC.booster.height} m`);
 addLabel(ship, new V3(R, 22, 0), 'Starship', `Upper stage · ${SPEC.ship.height} m`);
 addLabel(booster, new V3(0, -1.7, R), `${SPEC.booster.engines} × Raptor`, `${SPEC.booster.gimbal} gimbal · ${SPEC.booster.fixed} fixed`, 'minor');
-addLabel(booster, new V3(fin45, BH - 5.8, fin45), `Grid fins ×${SPEC.booster.gridFins}`, '', 'minor');
+addLabel(booster, new V3(fin45, FIN_Y, fin45), `Grid fins ×${SPEC.booster.gridFins}`, '', 'minor');
 addLabel(booster, new V3(-R * .7, BH - 1, R * .7), 'Hot-stage ring', '', 'minor');
 addLabel(ship, new V3(0, 26, R), 'Heat shield', 'Hex tile array', 'minor');
 addLabel(ship, new V3(R + 4, 9, 0), 'Aft flaps', '', 'minor');
 addLabel(scene, new V3(10, PAD_TOP - 2, 0), 'Orbital launch mount', `${SPEC.site.clamps} hold-down clamps`);
 addLabel(tower, new V3(TS, TH, TS), 'Integration tower', `${SPEC.site.tower} m`);
-addLabel(arms.left, new V3(33, 1.3, 0), 'Chopsticks', 'Catch / stack arms');
+addLabel(arms.left, new V3(ARM_LEN, ARM_H / 2, 0), 'Chopsticks', 'Catch / stack arms');
 addLabel(arms.qd, new V3(12, 1, 0), 'Ship QD arm', '', 'minor');
 addLabel(scene, new V3(95, 26, -87), 'Propellant farm', 'LOX · CH₄ · LN₂');
-addLabel(scene, new V3(150, 0.5, 0), 'R 150 m', '', 'dim minor');
-addLabel(scene, new V3(300, 0.5, 0), 'R 300 m', '', 'dim minor');
+addLabel(scene, new V3(150, LINE_LIFT + .1, 0), 'R 150 m', '', 'dim minor');
+addLabel(scene, new V3(300, LINE_LIFT + .1, 0), 'R 300 m', '', 'dim minor');
 addLabel(scene, new V3(0, 2, -712), 'N', '', 'dim');
 addLabel(scene, new V3(SHORE(-400) - 35, 2, -400), 'Boca Chica Beach', '', 'minor');
 addLabel(scene, new V3(1900, 0, -300), 'Gulf of Mexico', '', 'dim');
@@ -1885,7 +1976,6 @@ const dimLabels = [
   addLabel(scene, new V3(15.5, PAD_TOP + BH + SH + 1, 0), `${SPEC.stack.height.toFixed(1)} m overall`, '', 'dim'),
   addLabel(scene, new V3(-1.5, PAD_TOP + BH + SH + 9, 0), `Ø ${SPEC.stack.diameter.toFixed(1)}`, '', 'dim'),
 ];
-let showLabels = false;
 const _p = new V3();
 function updateLabels(hgt = 0) {
   const w = innerWidth, h = innerHeight;
@@ -1898,19 +1988,18 @@ function updateLabels(hgt = 0) {
     L.el.style.transform = `translate3d(${((_p.x + 1) / 2 * w).toFixed(1)}px,${((1 - _p.y) / 2 * h).toFixed(1)}px,0)`;
   }
 }
-let dimsWanted = true;   // dimension lines show with the callouts, and only on the pad
-const setDimsVisible = on => {
+function setDimsVisible(on) {   // dimension lines show with the callouts, and only on the pad
   dimsWanted = on; on = on && showLabels;
   dims.visible = on;
   dimLabels.forEach(el => { const L = labels.find(l => l.el === el); L.hidden = !on; });
-};
+}
 
 
 /* ---- part inspector + telemetry panel ---- */
 const B = SPEC.booster, SHP = SPEC.ship, ST = SPEC.stack, SITE = SPEC.site;
 const INFO = {
   booster: ['Stage 1', 'Super Heavy', 'Reusable first stage. Stainless steel tanks hold liquid oxygen and liquid methane. After separation it flies back and is caught by the tower.', [['Height', `${B.height} m`], ['Diameter', `${ST.diameter} m`], ['Engines', `${B.engines} Raptor`], ['Propellant', B.prop]]],
-  engines: ['Propulsion', 'Raptor cluster', `Full-flow staged combustion methalox engines. The inner ${B.gimbal} gimbal for steering; the outer ${B.fixed} are fixed.`, [['Count', `${B.engines}`], ['Center ring', '3'], ['Middle ring', '10'], ['Outer ring', '20']]],
+  engines: ['Propulsion', 'Raptor cluster', `Full-flow staged combustion methalox engines. The inner ${B.gimbal} gimbal for steering; the outer ${B.fixed} are fixed.`, [['Count', `${B.engines}`], ['Center ring', `${B.rings[0]}`], ['Middle ring', `${B.rings[1]}`], ['Outer ring', `${B.rings[2]}`]]],
   fins: ['Aero control', 'Grid fins', `${B.gridFins} steel lattice fins steer the booster on its way home (watch them move during the return). The chopsticks catch it just below them.`, [['Count', `${B.gridFins}`], ['Location', 'Forward dome']]],
   ship: ['Stage 2', 'Starship', 'Fully reusable upper stage and spacecraft. On real flights it re-enters belly-first, steering with its flaps; here it stays in orbit.', [['Height', `${SHP.height} m`], ['Diameter', `${ST.diameter} m`], ['Engines', `${SHP.rsl} RSL + ${SHP.rvac} RVac`], ['Propellant', SHP.prop], ['Payload', ST.payload]]],
   shipEngines: ['Propulsion', 'Ship engines', `${SHP.rsl} sea-level Raptors handle landing and steering. ${SHP.rvac} vacuum Raptors with large nozzles push the ship to orbit.`, [['Sea-level', `${SHP.rsl}`], ['Vacuum', `${SHP.rvac}`]]],
@@ -1922,11 +2011,6 @@ const INFO = {
   qd: ['Ground systems', 'Ship QD arm', 'Quick-disconnect arm that feeds propellant and power to the ship until it swings away before launch.', [['Retract', 'Before liftoff']]],
   farm: ['Ground systems', 'Propellant farm', 'Storage for liquid oxygen, liquid methane and liquid nitrogen, piped to the mount for loading.', [['Fluids', 'LOX · CH₄ · LN₂']]],
 };
-const infoEls = {
-  eb: document.getElementById('infoEyebrow'), t: document.getElementById('infoTitle'),
-  b: document.getElementById('infoBody'), l: document.getElementById('infoList'), x: document.getElementById('infoClose'),
-};
-const infoPanel = document.getElementById('info');
 function showInfo(key) {
   const d = INFO[key];
   if (!d) { infoPanel.hidden = true; return; }
@@ -1935,21 +2019,17 @@ function showInfo(key) {
   infoPanel.hidden = false;
 }
 infoEls.x.addEventListener('click', () => showInfo(null));
-const telemEl = document.getElementById('telem'), telemBtn = document.getElementById('telemBtn');
 telemBtn.addEventListener('click', () => {
   const open = telemEl.classList.toggle('open');
   telemBtn.setAttribute('aria-expanded', open);
 });
 
 /* ---- display toggles ---- */
-let explodeTarget = 0, explode = 0;
-const explodeBtn = document.getElementById('explodeBtn');
 explodeBtn.addEventListener('click', () => {
   explodeTarget = explodeTarget ? 0 : 28;
   explodeBtn.setAttribute('aria-pressed', !!explodeTarget);
   setDimsVisible(!explodeTarget);
 });
-const labelBtn = document.getElementById('labelBtn');
 labelBtn.addEventListener('click', () => { showLabels = !showLabels; labelBtn.setAttribute('aria-pressed', showLabels); setDimsVisible(dimsWanted); });
 
 
@@ -1972,8 +2052,7 @@ labelBtn.addEventListener('click', () => { showLabels = !showLabels; labelBtn.se
   document.getElementById('specNote').textContent = `Figures are approximate public values for ${SPEC.config}; Block 3, flying since 2026, is slightly larger. ` +
     'The ship follows a timeline modelled on real test flights rather than a full physics simulation; the booster return is simulated.';
 }
-const specModal = document.getElementById('specModal'), specBtn = document.getElementById('specBtn'), specClose = document.getElementById('specClose');
-function openSpec() { specModal.hidden = false; specClose.focus(); }
+function openSpec() { specModal.hidden = false; keys.clear(); specClose.focus(); }   // stop any keyboard flight
 function closeSpec() { specModal.hidden = true; specBtn.focus(); }
 specBtn.addEventListener('click', openSpec);
 specClose.addEventListener('click', closeSpec);
@@ -1981,7 +2060,6 @@ specModal.addEventListener('click', e => { if (e.target === specModal) closeSpec
 addEventListener('keydown', e => { if (e.key === 'Escape' && !specModal.hidden) closeSpec(); });
 
 /* ---- performance monitor ---- */
-const perfEl = document.getElementById('perf'), perfBtn = document.getElementById('perfBtn');
 const pf = { fps: document.getElementById('pfFps'), ms: document.getElementById('pfMs'), cpu: document.getElementById('pfCpu'),
   calls: document.getElementById('pfCalls'), tris: document.getElementById('pfTris'), res: document.getElementById('pfRes'),
   part: document.getElementById('pfPart'), mem: document.getElementById('pfMem') };
@@ -2049,16 +2127,13 @@ function updateHud(realDt) {
    11. MAIN LOOP
    Runs one frame: simulation, hardware, engines, camera, world, draw, interface.
    ═══════════════════════════════════════════════════════════════════════════════ */
-const clock = new THREE.Clock();
-let pulseT = 0, elapsed = 0;
+let pulseT = 0, elapsed = 0, lastTick = performance.now();
 setDimsVisible(true);
 
 /* Calm mode: the scene still has gentle motion (waves, the pad pulse), so it never fully stops,
-   but when nothing is flying, easing or being touched it only needs 30 frames a second. */
-/* Frame-rate cap: the whole scene draws at most MAX_FPS frames a second (try 60 for silkier motion,
-   at the cost of a busier graphics chip). Calm moments and orbit never go above 30. */
-const MAX_FPS = 30;
-let lastDraw = 0, calm = false, capped = false, lastHgt = 0;
+   but when nothing is flying, easing or being touched it only needs 30 frames a second.
+   The cap itself (MAX_FPS) and the calm / capped flags are in the shared state block (chapter 1). */
+let lastDraw = 0, lastHgt = 0;
 function sceneBusy(now) {
   return (F.state !== 'idle' && !paused) || fly || orbitGoal || keys.size || pointers.size ||
     now - lastPoke < 900 || Math.abs(explodeTarget - explode) > 0.01 ||
@@ -2114,7 +2189,8 @@ function frame() {
   if (now - lastDraw < minGap) { requestAnimationFrame(frame); return; }
   lastDraw = now;
   renderer.info.reset();
-  const realDt = Math.min(clock.getDelta(), 0.05);
+  const realDt = Math.min((now - lastTick) / 1000, 0.05);   // seconds since the last drawn frame
+  lastTick = now;
   const dt = paused ? 0 : realDt;   // simulation time; the camera keeps using real time
   elapsed += realDt;
 
@@ -2142,9 +2218,10 @@ function resize() {
 addEventListener('resize', resize);
 resize();
 requestAnimationFrame(frame);
+window.__booted = true;   // tells the boot guard (top of this file) that startup succeeded
 }
-// the coastline data block sits below this script, so start once the page has finished parsing
-if (document.readyState === 'loading') addEventListener('DOMContentLoaded', main); else main();
+// Module scripts run after the whole page is parsed, so the coastline data block below is already there.
+main();
 </script>
 
 <!-- Coastline data: Natural Earth 1:50m land (public domain) via the world-atlas package.
