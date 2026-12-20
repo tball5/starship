@@ -294,14 +294,14 @@ button.primary.reset{border-color:var(--accent);color:var(--accent)}
     if (e.target && e.target.tagName === 'SCRIPT') {
       show(location.protocol === 'file:'
         ? 'Browsers block JavaScript modules on pages opened straight from disk. Serve the folder instead, for example with "python3 -m http.server", then open http://localhost:8000.'
-        : 'The 3D engine (vendor/three/three.module.js) did not load. Check that the vendor folder was deployed with the page.');
+        : 'The 3D engine (vendor/three/three.module.min.js) did not load. Check that the vendor folder was deployed with the page.');
     } else if (e.message) {
       show(/webgl/i.test(e.message) ? 'This browser or device could not create a WebGL context. Try another browser, or turn on hardware acceleration.' : e.message);
     }
   }, true);
 })();
 </script>
-<script type="importmap">{ "imports": { "three": "./vendor/three/three.module.js" } }</script>
+<script type="importmap">{ "imports": { "three": "./vendor/three/three.module.min.js" } }</script>
 <script type="module">
 import * as THREE from 'three';
 

@@ -32,9 +32,8 @@ The **Camera** panel has preset views, follow ship / follow booster, the stage-s
 
 ```
 index.html               the whole app: styles, page, scene and simulation, plus coastline data at the end
-vendor/three/            three.js r187, unmodified official ES module build
-  three.module.js        imports three.core.js
-  three.core.js
+vendor/three/            three.js r187
+  three.module.min.js    official ES module build, minified into one file (see "Updating three.js")
   LICENSE                three.js MIT license
 README.md
 ```
@@ -70,7 +69,7 @@ Edit `SPEC` in chapter 1. The models, callouts, inspector, vehicle data sheet, c
 This round started from a code review of the version uploaded on Oct 21, 2026 (commit `dfa829d`).
 
 **three.js r147 from a CDN → r187 in the repo** (commit `a2f07b2`)
-- The official r187 module files are committed under `vendor/three/`, byte-identical to the npm release, and loaded with an import map. The r147 global `three.min.js` used before was removed upstream in r160, so the page couldn't be upgraded without this move. It also no longer depends on jsDelivr being reachable.
+- three.js r187 is committed under `vendor/three/` and loaded with an import map. It's the official npm release, minified into a single file (750 KB, about 190 KB gzipped; see "Updating three.js"). The r147 global `three.min.js` used before was removed upstream in r160, so the page couldn't be upgraded without this move. It also no longer depends on jsDelivr being reachable.
 - The look is kept the same. Two three.js defaults changed after r147: color management, and physical light units. The page turns color management off with linear output and multiplies both light intensities by π, which is what r147 did internally. Screenshots before and after match within one or two color levels.
 - `THREE.Clock` (deprecated in r183) is replaced with `performance.now()` timing.
 - A boot guard shows a clear message if three.js or WebGL fails to start.
@@ -103,17 +102,19 @@ The page works, loads its engine from the repo, and the issues found in the revi
   - `INFO` entries are unlabeled arrays (`[eyebrow, title, body, rows]`) and would read better as objects.
   - The two `<style>` blocks should be merged.
   - The phone layout uses fixed pixel offsets that depend on the telemetry panel's height.
-- **Size.** The vendored three.js is unminified (2.1 MB, about 420 KB gzipped) so it can be checked against the official release. A minified copy would load about 230 KB less over the network.
 
 ## Updating three.js
 
+`vendor/three/three.module.min.js` is the official npm build of three.js (`three.module.js` plus the `three.core.js` it imports), combined and minified with esbuild. The output is reproducible: the same three.js and esbuild versions always give the same file. To rebuild it, or to check the committed copy, run:
+
 ```bash
-npm pack three@<version>
-tar xzf three-<version>.tgz
-cp package/build/three.module.js package/build/three.core.js package/LICENSE vendor/three/
+npm pack three@0.187.0
+tar xzf three-0.187.0.tgz
+npx esbuild@0.28.2 package/build/three.module.js --bundle --minify --format=esm --outfile=vendor/three/three.module.min.js
+cp package/LICENSE vendor/three/
 ```
 
-Then check the [migration guide](https://github.com/mrdoob/three.js/wiki/Migration-Guide) for changes to shader chunks, lighting or color handling. The scene uses custom shaders and `onBeforeCompile`.
+For r187 with esbuild 0.28.2, the SHA-256 of `three.module.min.js` is `07db7ffc6f3d0e7843bc4a66d2aa0fc2d749c1d632aec39ccab492f1535e6b9a`. To upgrade, change `0.187.0` to the new version (for example `0.188.0`). Then check the [migration guide](https://github.com/mrdoob/three.js/wiki/Migration-Guide) for changes to shader chunks, lighting or color handling. The scene uses custom shaders and `onBeforeCompile`.
 
 ## Rolling back
 
