@@ -123,7 +123,7 @@ The page works, loads its engine from the repo, and the issues found in the revi
 - **Coastline data** is about 106 KB on one line inside `index.html`. Moving it to `land-data.js` would make the file easier to edit and diff.
 - **Splitting the script into modules** along the chapter lines (`vehicle.js`, `site.js`, `flight.js` and so on, plus `styles.css`). Now that the page loads as a module, this is a small step.
 - **Chapters still reach into each other.** The flight chapter updates interface panels and camera state directly. A few small `ui.*` / `cam.*` functions would make the boundaries clean.
-- **Steam and water on phones.** Steam puffs (plus up to 3,000 water droplets) can be up to 140 px across on phones (260 px on desktop). Check the performance panel on a real phone during liftoff; if frames drop, lower `uCap`, the steam count or the deluge rate in `emitDeluge`.
+- **Steam and water on phones.** Steam puffs can be up to 140 px across on phones (260 px on desktop), and the deluge adds up to 3,000 small droplets during the countdown. Check the performance panel on a real phone during liftoff; if frames drop, lower `uCap`, the steam count or the deluge rate in `emitDeluge`.
 - **Steam draw order.** Steam puffs aren't sorted by distance, so overlapping edges can occasionally pop.
 - **Smaller items.**
   - `INFO` entries are unlabeled arrays (`[eyebrow, title, body, rows]`) and would read better as objects.
