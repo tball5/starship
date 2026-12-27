@@ -242,6 +242,7 @@ button.primary.reset{border-color:var(--accent);color:var(--accent)}
       <button id="followBtn" aria-pressed="true">Follow ship</button>
       <button id="followBstBtn" aria-pressed="false" disabled>Follow booster</button>
       <button id="explodeBtn" aria-pressed="false">Separate stages</button>
+      <button id="lookBtn" aria-pressed="false">Realistic</button>
       <button id="labelBtn" aria-pressed="false">Callouts</button>
       <button id="specBtn" aria-haspopup="dialog">Vehicle data</button>
       <button id="perfBtn" aria-pressed="true">Performance</button>
@@ -349,6 +350,8 @@ renderer.setSize(innerWidth, innerHeight);
 stageEl.appendChild(renderer.domElement);
 
 renderer.autoClear = false;
+renderer.shadowMap.enabled = true;       // only the realistic look casts shadows (sunLight.castShadow, set in setLook)
+renderer.shadowMap.autoUpdate = false;   // redrawn only while something near the pad is moving
 renderer.info.autoReset = false;   // two passes per frame: reset manually so the perf panel sees both
 
 /* Two passes: the Earth pass (sky dome, stars, globe) works in kilometres so the
@@ -367,7 +370,14 @@ const SUN_DIR = new V3(-0.95, 0.16, 0.2).normalize();
 const sunLight = new THREE.DirectionalLight(0xffcf96, 1.25 * Math.PI);
 sunLight.position.copy(SUN_DIR).multiplyScalar(1000);
 scene.add(sunLight);
-scene.add(new THREE.HemisphereLight(0xa9c1e6, 0x6e5a3c, 0.75 * Math.PI));
+const skyLight = new THREE.HemisphereLight(0xa9c1e6, 0x6e5a3c, 0.75 * Math.PI);
+scene.add(skyLight);
+{ // the sun is only 9° up, so shadows are long: this box covers the site and ~650 m of ground to its east
+  const sh = sunLight.shadow, c = sh.camera;
+  sh.mapSize.setScalar(COARSE ? 1024 : 2048);
+  c.left = -170; c.right = 170; c.top = 180; c.bottom = -110; c.near = 10; c.far = 2400;
+  sh.normalBias = 0.12; sh.bias = -0.0004; sh.radius = 2;
+}
 // the point the camera aims at; moved by the camera controls (chapter 9)
 const controls = { target: new V3() };
 
@@ -424,6 +434,10 @@ let paused = false, pauseStatus = null;                     // pause, and the st
 let follow = true, followWho = 'ship';                      // camera follows 'ship', 'booster' or 'earth' (whole-globe view)
 let fly = null, orbitGoal = null, wasOrbiting = false, retargetPending = false;   // camera moves in progress
 let explodeTarget = 0, explode = 0;                         // stage-separation view: target and current gap (m)
+/* The two looks. Blueprint draws straight to the screen, as it always has. Realistic swaps the drawing's lines and
+   see-through fills for solid lit materials (skins), and adds shadows, reflections, bloom and tone mapping (chapter 11).
+   realU is shared by the ground and water shaders: 0 blueprint, 1 realistic. */
+const LOOK = { real: false, skins: [], scale: 1, fire: null }, realU = { value: 0 };   // scale: render resolution · fire: the vehicle firing this frame
 let showLabels = false, dimsWanted = true;                  // callouts on; dimension lines allowed
 const MAX_FPS = 30;   // frame-rate cap (try 60 for silkier motion, at the cost of a busier graphics chip)
 let calm = false, capped = false;                           // drawing at the 30 fps calm / orbit rate
@@ -435,7 +449,7 @@ const ui = {
   slow: $('slowBtn'), fast: $('fastBtn'), warpLbl: $('warpLbl'),
   alt: $('tAlt'), vel: $('tVel'), down: $('tDown'), pitch: $('tPitch'), stage: $('tStage'), phase: $('tPhase'), bar: $('propBar'),
 };
-const followBtn = $('followBtn'), followBstBtn = $('followBstBtn'), explodeBtn = $('explodeBtn'), labelBtn = $('labelBtn');
+const followBtn = $('followBtn'), followBstBtn = $('followBstBtn'), explodeBtn = $('explodeBtn'), labelBtn = $('labelBtn'), lookBtn = $('lookBtn');
 const infoPanel = $('info');
 const infoEls = { eb: $('infoEyebrow'), t: $('infoTitle'), b: $('infoBody'), l: $('infoList'), x: $('infoClose') };
 const telemEl = $('telem'), telemBtn = $('telemBtn');
@@ -463,6 +477,89 @@ const M = {
   hot:   new THREE.MeshBasicMaterial({ color: 0xffb547, transparent: true, opacity: 0.12, side: THREE.DoubleSide, depthWrite: false }),
 };
 
+/* ---------- realistic materials ----------
+   Physically based (metalness / roughness). The surface detail that would normally come from texture files (weld
+   seams, tile pattern, stains, brushed roughness, bumps) is computed in the shader from the point's position on the
+   part, so nothing has to be downloaded. Each detail fades out before it gets smaller than a pixel, so it doesn't
+   shimmer. SURF[kind] sets c (linear colour), r (roughness), m (metalness) and b (bump height, metres) from
+   q (position on the part, metres), n (its normal) and px (size of a pixel, metres). */
+const SURF_LIB = `varying vec3 vPartP; varying vec3 vPartN;
+  float h13(vec3 p) { p = fract(p * 0.1031); p += dot(p, p.zyx + 31.32); return fract((p.x + p.y) * p.z); }
+  float vn(vec3 p) { vec3 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(mix(h13(i), h13(i + vec3(1,0,0)), f.x), mix(h13(i + vec3(0,1,0)), h13(i + vec3(1,1,0)), f.x), f.y),
+               mix(mix(h13(i + vec3(0,0,1)), h13(i + vec3(1,0,1)), f.x), mix(h13(i + vec3(0,1,1)), h13(i + vec3(1,1,1)), f.x), f.y), f.z); }
+  float seen(float size, float px) { return 1.0 - smoothstep(0.35, 1.2, px / size); }
+  vec3 bumped(vec3 pos, vec3 N, float h, float face) {   // tilt the normal by the slope of h across the screen
+    vec3 sx = dFdx(pos), sy = dFdy(pos), r1 = cross(sy, N), r2 = cross(N, sx);
+    float det = dot(sx, r1) * face;
+    return normalize(abs(det) * N - sign(det) * (dFdx(h) * r1 + dFdy(h) * r2)); }
+`;
+const HEX = `
+  { vec2 g = uv / 0.42, s = vec2(1.0, 1.7320508);
+    vec2 a = mod(g, s) - s * 0.5, d = mod(g - s * 0.5, s) - s * 0.5, e = dot(a, a) < dot(d, d) ? a : d;
+    float k = seen(0.42, px), edge = 0.5 - max(abs(e.x), dot(abs(e), vec2(0.5, 0.8660254))), id = h13(vec3(floor((g - e) * 2.0 + 0.5), 3.0));
+    float gap = 1.0 - smoothstep(0.01, 0.05, edge);
+    float patch_ = vn(vec3(uv * 0.35, 5.0));
+    c = vec3(0.020, 0.021, 0.024) * (0.75 + 0.5 * patch_ + 0.9 * (id - 0.5) * k); c *= 1.0 - 0.55 * gap * k;
+    r = mix(0.56, 0.50 + 0.14 * id, k); m = 0.0; b = -0.012 * gap * k; }`;
+const STEEL = `
+  { float ring = q.y / 1.83, id = floor(ring), dr = min(fract(ring), 1.0 - fract(ring)) * 1.83;
+    float along = atan(q.x, q.z) * 4.5 / 9.42 + h13(vec3(id, 1.0, 2.0)) * 3.0, ds = min(fract(along), 1.0 - fract(along)) * 9.42;
+    float weld = max(1.0 - smoothstep(0.02, 0.07, dr), 1.0 - smoothstep(0.02, 0.07, ds)) * seen(0.14, px);
+    float brush = vn(vec3(q.x * 0.5, q.y * 11.0, q.z * 0.5)) * seen(0.1, px), cloud = vn(q * 0.45);
+    c = vec3(0.60, 0.605, 0.61) * (0.86 + 0.14 * h13(vec3(id, 4.0, 1.0)) + 0.10 * cloud) * (1.0 - 0.35 * weld);
+    r = 0.33 + 0.12 * cloud + 0.10 * brush + 0.2 * weld; m = 1.0;
+    b = 0.030 * vn(vec3(q.x * 0.7, q.y * 1.1, q.z * 0.7)) * seen(0.8, px) + 0.006 * weld;
+    float soot = smoothstep(4.5, 0.0, q.y) * (0.35 + 0.4 * vn(vec3(q.x, q.y * 0.4, q.z) * 1.3)); c *= 1.0 - soot * 0.7; r += soot * 0.3; }`;
+const SURF = {
+  steel: STEEL,
+  tiles: `{ vec2 uv = vec2(atan(q.x, q.z) * 4.5, q.y); ${HEX} }`,
+  flapA: `if (n.z > -0.5) { vec2 uv = q.xy; ${HEX} } else ${STEEL}`,    // tiles on the windward face and edges, steel behind
+  flapB: `if (n.z < 0.5) { vec2 uv = q.xy; ${HEX} } else ${STEEL}`,
+  engine: `{ float f = vn(q * 3.0); c = mix(vec3(0.20, 0.17, 0.15), vec3(0.34, 0.27, 0.21), f); r = 0.38 + 0.25 * f; m = 0.9; }`,
+  gray: `{ float f = vn(vec3(q.x * 1.6, q.y * 0.16, q.z * 1.6)), f2 = vn(q * 0.35);
+    c = vec3(0.150, 0.158, 0.168) * (0.75 + 0.35 * f2) * (1.0 - 0.35 * smoothstep(0.55, 0.85, f)); r = 0.5 + 0.25 * f2; m = 0.35;
+    float j = min(fract(q.x / 4.0), fract(q.y / 4.0)); j = min(j, fract(q.z / 4.0)) * 4.0; c *= 1.0 - 0.3 * (1.0 - smoothstep(0.03, 0.08, j)) * seen(0.1, px); }`,
+  beam: `{ c = vec3(0.085, 0.092, 0.100) * (0.8 + 0.4 * vn(q * 0.5)); r = 0.55; m = 0.4; }`,
+  concrete: `{ float f = vn(q * 0.5) * 0.6 + vn(q * 2.1) * 0.4; c = vec3(0.30, 0.29, 0.265) * (0.72 + 0.45 * f); r = 0.92; m = 0.0; b = 0.01 * vn(q * 5.0) * seen(0.2, px); }`,
+  tank: `{ float f = vn(vec3(q.x * 1.2, q.y * 0.10, q.z * 1.2)); c = vec3(0.70, 0.70, 0.675) * (1.0 - 0.22 * smoothstep(0.5, 0.9, f)); r = 0.34 + 0.2 * f; m = 0.0; }`,
+};
+function realMat(kind, extra = {}) {
+  const mat = new THREE.MeshStandardMaterial({ side: THREE.DoubleSide, ...extra });
+  mat.userData.real = true;
+  mat.customProgramCacheKey = () => 'real-' + kind;
+  mat.onBeforeCompile = sh => {
+    sh.vertexShader = 'varying vec3 vPartP; varying vec3 vPartN;\n' + sh.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\n vPartP = position; vPartN = normal;');
+    sh.fragmentShader = SURF_LIB + sh.fragmentShader
+      .replace('#include <color_fragment>', `#include <color_fragment>
+        vec3 q = vPartP, n = vPartN, c = vec3(0.5); float px = length(fwidth(q)) * 0.7, r = 0.5, m = 0.0, b = 0.0;
+        ${SURF[kind]}
+        diffuseColor.rgb = c;`)
+      // inside walls of the open hull sit a touch deeper: depth is written once per pixel here, so without this
+      // they win some pixels along the outline and leave it dotted
+      .replace('#include <logdepthbuf_fragment>', '#include <logdepthbuf_fragment>\n if (!gl_FrontFacing) gl_FragDepth += 0.0144 * logDepthBufFC * 0.5;')
+      .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\n roughnessFactor = clamp(r, 0.05, 1.0);')
+      .replace('#include <metalnessmap_fragment>', '#include <metalnessmap_fragment>\n metalnessFactor = m;')
+      .replace('#include <normal_fragment_maps>', '#include <normal_fragment_maps>\n normal = bumped(-vViewPosition, normal, b, faceDirection);')
+      // the sky map (makeSkyMap, chapter 11) lights these, so leave out the flat hemisphere light the ground uses
+      .replace('#include <lights_fragment_begin>', THREE.ShaderChunk.lights_fragment_begin.replace('NUM_HEMI_LIGHTS > 0', '0 > 1'))
+      // the sun mirrored in bare steel is far brighter than a screen can show: cap it so it stays a highlight
+      .replace('#include <lights_fragment_end>', '#include <lights_fragment_end>\n reflectedLight.directSpecular = min(reflectedLight.directSpecular, vec3(1.3, 1.15, 0.95));')
+      // lighting is computed in linear light; the rest of the scene is written in display values, so match it here
+      .replace('#include <opaque_fragment>', '#include <opaque_fragment>\n gl_FragColor.rgb = pow(max(gl_FragColor.rgb, 0.0), vec3(1.0 / 2.2));');
+  };
+  return mat;
+}
+const REAL = Object.fromEntries(Object.keys(SURF).map(k => [k, realMat(k)]));
+REAL.hot = realMat('engine', { emissive: 0xff7a26, emissiveIntensity: 0 });   // hot-stage ring; its glow follows M.hot
+/* which realistic material replaces a blueprint fill, by inspector key; null hides it (solid beams stand in for it) */
+const SKIN = {
+  booster: m => (m === M.hot ? REAL.hot : REAL.steel), engines: () => REAL.engine, fins: m => (m === M.fill ? null : REAL.steel),
+  ship: () => REAL.steel, shipEngines: () => REAL.engine, shield: () => REAL.tiles, flaps: () => REAL.flapA,
+  olm: m => (m === M.pad ? REAL.gray : REAL.beam), trench: () => null, tower: () => null,
+  chop: () => null, qd: () => null, farm: () => REAL.tank,
+};
+
 /* Lines drawn on the ground sit LINE_LIFT metres above it. The renderer uses a logarithmic depth buffer,
    which writes depth from the shader, and GPUs skip polygonOffset when a shader does that, so lifting is
    the only way to keep ground lines from flickering into the terrain (0.4 m is enough on phones too). */
@@ -480,6 +577,31 @@ function segs(arr, mat = M.mid) {
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(arr, 3));
   return new THREE.LineSegments(g, mat);
+}
+/* solid beams along a list of line segments (same x,y,z,x,y,z… list as segs), w wide and h tall. Only the realistic
+   look shows them: they turn the drawing's lattices and trusses into steel. */
+function beams(arr, w, h = w, mat = REAL.beam) {
+  const pos = [], nor = [], a = new V3(), b = new V3(), d = new V3(), sd = new V3(), up = new V3(), c = [], v = new V3();
+  for (let i = 0; i < arr.length; i += 6) {
+    a.fromArray(arr, i); b.fromArray(arr, i + 3); d.subVectors(b, a).normalize();
+    sd.set(0, 1, 0); if (Math.abs(d.y) > 0.99) sd.set(1, 0, 0);
+    sd.cross(d).normalize(); up.crossVectors(d, sd);
+    [[1, 1], [-1, 1], [-1, -1], [1, -1]].forEach(([s, u], k) => { c[k] = v.copy(sd).multiplyScalar(s * w / 2).addScaledVector(up, u * h / 2).clone(); });
+    [up, sd.clone().negate(), up.clone().negate(), sd].forEach((n, k) => {
+      const p = c[k], q = c[(k + 1) % 4];
+      for (const [e, o] of [[a, p], [a, q], [b, q], [a, p], [b, q], [b, p]]) { pos.push(e.x + o.x, e.y + o.y, e.z + o.z); nor.push(n.x, n.y, n.z); }
+    });
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
+  const mesh = new THREE.Mesh(g, mat); mesh.visible = false;
+  return mesh;
+}
+function boxEdges(l, h, w, cx = 0) {   // the 12 edges of a box, as segments
+  const v = [], [x0, x1, y, z] = [cx - l / 2, cx + l / 2, h / 2, w / 2];
+  for (const a of [-1, 1]) for (const b of [-1, 1]) v.push(x0, a * y, b * z, x1, a * y, b * z);
+  for (const x of [x0, x1]) for (const a of [-1, 1]) v.push(x, a * y, -z, x, a * y, z, x, -y, a * z, x, y, a * z);
+  return v;
 }
 function poly(pts, mat = M.mid, closed = false) {
   const g = new THREE.BufferGeometry().setFromPoints(pts);
@@ -548,6 +670,7 @@ function buildBooster() {
     v.push(c, BH - 1.75, s, c, BH - 0.25, s);
   }
   g.add(segs(v, M.acc));
+  g.add(beams(v, 0.16, 0.16, REAL.steel));   // hot-stage vent struts
   for (let y = 6; y < BH - 3; y += 4.4) g.add(loop(R + 0.01, y, 72, M.faint));
   const st = [];
   for (let i = 0; i < 8; i++) { const a = i / 8 * Math.PI * 2; st.push(Math.cos(a) * (R + .02), 3, Math.sin(a) * (R + .02), Math.cos(a) * (R + .02), BH - 2, Math.sin(a) * (R + .02)); }
@@ -569,6 +692,10 @@ function buildBooster() {
     for (let i = 1; i < 6; i++) { const x = R + i * 0.7; lat.push(x, lt, -1.7, x, lt, 1.7); }
     for (let i = 1; i < 5; i++) { const z = -1.7 + i * 0.68; lat.push(R, lt, z, R + 4.2, lt, z); }
     hinge.add(segs(lat, M.mid));
+    const mesh = [];   // the real fin is an open honeycomb of steel plates
+    for (let i = 0; i <= 11; i++) { const x = R + i * 4.2 / 11; mesh.push(x, 0, -1.7, x, 0, 1.7); }
+    for (let i = 0; i <= 9; i++) { const z = -1.7 + i * 3.4 / 9; mesh.push(R, 0, z, R + 4.2, 0, z); }
+    hinge.add(beams(mesh, 0.07, FIN_T, REAL.engine));
     piv.add(hinge); finHinges.push(hinge);
     piv.add(at(part(new THREE.BoxGeometry(0.8, 1.6, 1.6), { fill: M.fillS }), R + 0.2, -0.2, 0));
     fins.add(piv);
@@ -772,6 +899,7 @@ function buildTrench() {
   const n = [];
   for (const [x, z] of DELUGE) n.push(x, bucketY(z) + LINE_LIFT, z - 0.6, x, bucketY(z) + LINE_LIFT, z + 0.6);
   g.add(segs(n, M.acc));
+  g.add(beams(n, 0.5, 0.35));
   tag(g, 'trench');
   return g;
 }
@@ -795,14 +923,24 @@ function buildTower() {
   }
   for (let j = 0; j < 4; j++) { const [x1, z1] = c[j], [x2, z2] = c[(j + 1) % 4]; v.push(x1, TH, z1, x2, TH, z2); }
   g.add(segs(v, M.mid));
+  g.add(beams(v.slice(0, 24), 1.0), beams(v.slice(24), 0.42));   // corner columns, then the bracing
+  for (let y = 9; y < TH; y += 9) { const f = new THREE.Mesh(new THREE.BoxGeometry(TS * 2, 0.3, TS * 2), REAL.beam); f.visible = false; g.add(at(f, 0, y, 0)); }   // floors
+  g.add(beams([0, TH, 0, 0, TH + 14, 0, -TS, TH, -TS, 0, TH + 6, 0, TS, TH, TS, 0, TH + 6, 0], 0.3));
+  g.add(beams([TS + 0.6, 2, -2.5, TS + 0.6, TH - 4, -2.5, TS + 0.6, 2, 2.5, TS + 0.6, TH - 4, 2.5], 0.45, 0.6));   // carriage rails
   g.add(at(new THREE.Mesh(new THREE.BoxGeometry(TS * 2, TH, TS * 2), M.fillS), 0, TH / 2, 0));
   g.add(segs([0, TH, 0, 0, TH + 14, 0, -TS, TH, -TS, 0, TH + 6, 0, TS, TH, TS, 0, TH + 6, 0], M.line));
   g.add(segs([TS + 0.6, 2, -2.5, TS + 0.6, TH - 4, -2.5, TS + 0.6, 2, 2.5, TS + 0.6, TH - 4, 2.5], M.acc));
   // base building
   g.add(at(part(new THREE.BoxGeometry(18, 7, 18), { fill: M.fillS }), 0, 3.5, 0));
+  g.add(at(new THREE.Mesh(new THREE.BoxGeometry(18, 7, 18), REAL.concrete), 0, 3.5, 0));   // realistic only: the blueprint fills merge with the shaft's
 
   const car = new THREE.Group(); car.position.y = CH; arms.carriage = car;
   car.add(part(new THREE.BoxGeometry(TS * 2 + 2.4, 7, TS * 2 + 2.4), { fill: M.fillS }));
+  {
+    const k = TS + 1.2, x = [];   // carriage frame with crossed bracing on its four sides
+    for (const s of [-1, 1]) x.push(-k, -3.5, s * k, k, 3.5, s * k, -k, 3.5, s * k, k, -3.5, s * k, s * k, -3.5, -k, s * k, 3.5, k, s * k, 3.5, -k, s * k, -3.5, k);
+    car.add(beams(boxEdges(2 * k, 7, 2 * k), 0.9), beams(x, 0.5));
+  }
   const mkArm = (len, h, w) => {
     const a = new THREE.Group();
     a.add(at(part(new THREE.BoxGeometry(len, h, w)), len / 2, 0, 0));
@@ -812,6 +950,9 @@ function buildTower() {
       t.push(i, -h / 2, w / 2, i + 1.3, h / 2 + 0.001, w / 2);
     }
     a.add(segs(t, M.dim));
+    const br = [];   // side bracing: the drawing only shows the top and bottom
+    for (let i = 0; i < len - 2; i += 2.6) for (const s of [-1, 1]) br.push(i, -h / 2, s * w / 2, i + 1.3, h / 2, s * w / 2, i + 1.3, h / 2, s * w / 2, i + 2.6, -h / 2, s * w / 2);
+    a.add(beams(boxEdges(len, h, w, len / 2), 0.34), beams(t, 0.14), beams(br, 0.18));
     return a;
   };
   arms.left = mkArm(ARM_LEN, ARM_H, ARM_W); at(arms.left, TS, ARM_Y, R + 1.3); car.add(arms.left);
@@ -921,15 +1062,19 @@ function bake(root, keep = []) {
       if (!buckets.has(k)) buckets.set(k, { proto: ch, parts: [] });
       const g = ch.geometry.index ? ch.geometry.toNonIndexed() : ch.geometry.clone();
       g.applyMatrix4(rel.multiplyMatrices(inv, ch.matrixWorld));
-      buckets.get(k).parts.push(g.attributes.position.array);
+      buckets.get(k).parts.push([g.attributes.position.array, g.attributes.normal?.array]);
       merged.push(ch);
     }
   })(root);
   merged.forEach(o => o.parent.remove(o));
   for (const { proto, parts } of buckets.values()) {
-    const arr = new Float32Array(parts.reduce((n, a) => n + a.length, 0));
-    let off = 0; for (const a of parts) { arr.set(a, off); off += a.length; }
-    const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(arr, 3));
+    const g = new THREE.BufferGeometry(), len = parts.reduce((n, a) => n + a[0].length, 0);
+    ['position', 'normal'].forEach((name, k) => {   // outlines have no normals; fills need them for the realistic look
+      if (!parts.every(a => a[k])) return;
+      const arr = new Float32Array(len);
+      let off = 0; for (const a of parts) { arr.set(a[k], off); off += a[k].length; }
+      g.setAttribute(name, new THREE.BufferAttribute(arr, 3));
+    });
     const m = proto.isMesh ? new THREE.Mesh(g, proto.material) : new THREE.LineSegments(g, proto.material);
     m.userData.key = proto.userData.key;
     root.add(m);
@@ -943,6 +1088,19 @@ bake(tower, [arms.carriage, arms.qd]); bake(arms.carriage, [arms.left, arms.righ
 bake(arms.left); bake(arms.right); bake(arms.qd);
 pickables.length = 0;
 scene.traverse(o => { if (o.isMesh && o.userData.key) pickables.push(o); });
+
+/* every line and fill on the site and vehicles, with what it becomes in the realistic look (bp / real: null = hidden).
+   Hidden meshes still answer clicks, so the inspector works the same in both looks. */
+[olm, trench, tower, farm, stack].forEach(root => root.traverse(o => {
+  if (!(o.isMesh || o.isLine) || o.material.isShaderMaterial) return;
+  const solid = o.material.userData.real;
+  LOOK.skins.push({ o, bp: solid ? null : o.material, real: solid ? o.material : o.isMesh ? SKIN[o.userData.key](o.material) : null });
+  if (solid) o.visible = false;
+  if (o.isMesh) o.castShadow = o.receiveShadow = true;
+}));
+ship.userData.hinges.forEach(({ h, side }) => h.traverse(o => {   // the two sides are mirrored, so their tiled faces are too
+  if (o.isMesh && side < 0) LOOK.skins.find(k => k.o === o).real = REAL.flapB;
+}));
 
 /* radar pulse ring */
 const pulse = loop(1, LINE_LIFT + .1, 96, new THREE.LineBasicMaterial({ color: 0xffb547, transparent: true, opacity: .5 }));
@@ -972,6 +1130,7 @@ const WATER_Y = -1.0;
 const SHORE_K = { x: 650, a1: 45, l1: 900, a2: 18, l2: 230, ph2: 1.3 };   // metres east, then two sine wiggles
 const SHORE = z => SHORE_K.x + SHORE_K.a1 * Math.sin(z / SHORE_K.l1) + SHORE_K.a2 * Math.sin(z / SHORE_K.l2 + SHORE_K.ph2);
 const glf = n => (Number.isInteger(n) ? n.toFixed(1) : String(n));   // JS number → GLSL float literal
+const glColor = c => `vec3(${c.toArray().map(v => v.toFixed(4)).join(', ')})`;
 const SHORE_GLSL = `float shoreX(float z) { return ${glf(SHORE_K.x)} + ${glf(SHORE_K.a1)} * sin(z / ${glf(SHORE_K.l1)}) + ${glf(SHORE_K.a2)} * sin(z / ${glf(SHORE_K.l2)} + ${glf(SHORE_K.ph2)}); }\n`;
 const ROAD_Z = x => 150 + 50 * Math.sin(x / 2100);                                 // Highway 4 from the west to the beach
 const ROAD_END = SHORE(ROAD_Z(600)) - 70;
@@ -1042,11 +1201,41 @@ const FADE_FRAG = `uniform float uFade; uniform vec2 uEdge; varying vec2 vFadeXZ
 /* withFade(mat, holeInTrench): holeInTrench also cuts the flame-trench footprint out of the surface, pixel-
    exact. The terrain uses it: its rings are metres apart near the pad and can't follow the trench walls, so
    the trench is drawn as its own solid pit (buildPit) and the terrain simply stops at the pit's edge. */
-function withFade(mat, holeInTrench = false) {
+/* The realistic look on open ground (uReal = 1): fine soil detail, stronger direct sun against weaker sky light so
+   the long shadows read, and soft contact shade where the tower, tanks and tower base meet the ground. */
+const GROUND_REAL = `uniform float uReal;
+  float gh(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+  float gn(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(gh(i), gh(i + vec2(1, 0)), f.x), mix(gh(i + vec2(0, 1)), gh(i + vec2(1, 1)), f.x), f.y); }
+  float boxD(vec2 p, vec2 h) { vec2 d = abs(p) - h; return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0); }
+  float soil(vec2 p) {
+    float px = length(fwidth(p)), v = 0.0;
+    v += (gn(p * 0.06) - 0.5) * 0.22 * (1.0 - smoothstep(4.0, 14.0, px));
+    v += (gn(p * 0.45) - 0.5) * 0.20 * (1.0 - smoothstep(0.6, 2.0, px));
+    v += (gn(p * 3.1) - 0.5) * 0.16 * (1.0 - smoothstep(0.08, 0.3, px));
+    return 1.0 + v;
+  }
+  /* the concrete apron, drawn per pixel: the ground mesh colours it per vertex (groundColor), which leaves ragged edges */
+  vec3 apron(vec3 c, vec2 p) {
+    float d = min(boxD(p, vec2(62.0)), boxD(p - vec2(95.0, -72.0), vec2(33.0, 32.0))), w = max(length(fwidth(p)), 0.08);
+    float near = 1.0 - smoothstep(190.0, 240.0, length(p));
+    vec3 con = CONCRETE; vec2 j = abs(fract(p / 7.75) - 0.5) * 7.75;   // slab joints
+    con *= 1.0 - 0.22 * (1.0 - smoothstep(0.05, 0.14, 3.875 - max(j.x, j.y))) * (1.0 - smoothstep(0.1, 0.4, w));
+    return mix(c, mix(con, GRAVEL, smoothstep(-w, w, d)), near);
+  }
+  float contact(vec2 p) {
+    vec2 l = p - vec2(95.0, -78.0), c = clamp(floor(l / 9.0 + vec2(2.0, 1.5)), vec2(0.0), vec2(3.0, 2.0));
+    float d = length(l - (c * 9.0 - vec2(13.5, 9.0))) - 3.2;
+    d = min(d, min(boxD(l - vec2(0.0, 24.0), vec2(17.0, 2.2)), boxD(l - vec2(0.0, 33.0), vec2(17.0, 2.2))));
+    d = min(d, boxD(p - vec2(TOWER_X, 0.0), vec2(9.0)));
+    return 1.0 - 0.45 * exp(-max(d, 0.0) / 2.2);
+  }
+`;
+function withFade(mat, holeInTrench = false, ground = false) {
   const hole = holeInTrench
     ? `if (abs(vFadeXZ.x) < ${glf(PIT_HALF_W)} && abs(vFadeXZ.y) < ${glf(TR_HALF_L)}) discard;\n` : '';
   mat.onBeforeCompile = sh => {
-    Object.assign(sh.uniforms, fadeU);
+    Object.assign(sh.uniforms, fadeU, { uReal: realU });
     sh.vertexShader = 'varying vec2 vFadeXZ;\n' + sh.vertexShader.replace('#include <project_vertex>', `#include <project_vertex>
       vec4 fadeP = vec4(transformed, 1.0);
       #ifdef USE_INSTANCING
@@ -1054,6 +1243,12 @@ function withFade(mat, holeInTrench = false) {
       #endif
       vFadeXZ = (modelMatrix * fadeP).xz;`);
     sh.fragmentShader = FADE_FRAG + sh.fragmentShader.replace('void main() {', 'void main() {\n  if (fadeDiscard()) discard;\n  ' + hole);
+    if (ground) {
+      sh.fragmentShader = GROUND_REAL.replace('TOWER_X', glf(TX)).replace('CONCRETE', glColor(COL.concrete)).replace('GRAVEL', glColor(COL.gravel)) + sh.fragmentShader
+        .replace('#include <color_fragment>', '#include <color_fragment>\n if (uReal > 0.5) { ' + (holeInTrench ? 'diffuseColor.rgb = apron(diffuseColor.rgb, vFadeXZ); ' : '') + 'diffuseColor.rgb *= soil(vFadeXZ); }')
+        .replace('#include <lights_fragment_end>', `#include <lights_fragment_end>
+          if (uReal > 0.5) { reflectedLight.directDiffuse *= 2.6; reflectedLight.indirectDiffuse *= vec3(0.68, 0.64, 0.58) * contact(vFadeXZ); }`);
+    }
   };
   return mat;
 }
@@ -1077,7 +1272,7 @@ function polarDisc(NR, NS, EXP, vertex) {
   return g;
 }
 
-const terrainMat = withFade(new THREE.MeshLambertMaterial({ vertexColors: true }), true);
+const terrainMat = withFade(new THREE.MeshLambertMaterial({ vertexColors: true }), true, true);
 function buildTerrain() {
   const NR = 200, NS = 240, cols = new Float32Array((1 + NR * NS) * 3), c = new THREE.Color();
   const g = polarDisc(NR, NS, 2.3, (k, x, z, pos) => {
@@ -1110,7 +1305,7 @@ const waterMat = new THREE.ShaderMaterial({
     }`,
   fragmentShader: FADE_FRAG + SHORE_GLSL + `#include <logdepthbuf_pars_fragment>
     #include <fog_pars_fragment>
-    uniform float uTime; uniform vec3 uSun, uDeep, uShallow, uSky, uSunCol;
+    uniform float uTime, uReal; uniform vec3 uSun, uDeep, uShallow, uSky, uSunCol;
     varying vec3 vW;
     // one swell: exponential-sine profile gives sharp crests and wide troughs (deep-water speed √(g·k)).
     // Each swell fades out once it would be smaller than a few pixels, so distant water doesn't shimmer.
@@ -1145,6 +1340,14 @@ const waterMat = new THREE.ShaderMaterial({
       col *= 0.9 + 0.2 * clamp(crest / 2.6, 0.0, 1.0);                      // lighter water on the crests
       float rs = max(dot(reflect(-V, n), uSun), 0.0);
       col += uSunCol * (pow(rs, 700.0) * 5.0 + pow(rs, 60.0) * 0.35);       // crisp glints + soft sheen
+      if (uReal > 0.5) {   // realistic: mirror the sky's own gradient (same colours as skyMat), with a brighter sun path
+        vec3 rd = reflect(-V, n); rd.y = abs(rd.y);
+        float w = pow(max(dot(normalize(rd.xz + 1e-5), normalize(uSun.xz)) * 0.5 + 0.5, 0.0), 3.0);
+        vec3 skyR = mix(mix(vec3(0.84, 0.765, 0.76), vec3(1.0, 0.69, 0.447), w), vec3(0.247, 0.435, 0.682), pow(clamp(rd.y, 0.0, 1.0), 0.45));
+        float f = 0.02 + 0.98 * pow(1.0 - max(dot(n, V), 0.0), 5.0);
+        col = mix(uDeep * vec3(0.62, 0.80, 0.86) * (0.85 + 0.3 * clamp(crest / 2.6, 0.0, 1.0)), skyR, pow(f, 0.55) * 0.92);
+        col += uSunCol * (pow(rs, 900.0) * 7.0 + pow(rs, 90.0) * 0.55);
+      }
       col = mix(col, vec3(0.92, 0.94, 0.95), smoothstep(0.78, 0.95, crest / 2.6) * 0.3 * (1.0 - smoothstep(800.0, 3000.0, dist)));
       float d = vW.x - shoreX(vW.z);   // metres past the shoreline (same curve as SHORE() in JS)
       col = mix(uShallow, col, smoothstep(-20.0, 140.0, d));
@@ -1155,7 +1358,7 @@ const waterMat = new THREE.ShaderMaterial({
       #include <fog_fragment>
     }`,
 });
-Object.assign(waterMat.uniforms, fadeU);
+Object.assign(waterMat.uniforms, fadeU, { uReal: realU });
 function buildWater() {
   return new THREE.Mesh(polarDisc(48, 120, 1.6, (k, x, z, pos) => { pos[k * 3] = x; pos[k * 3 + 1] = WATER_Y - drop(x, z); pos[k * 3 + 2] = z; }), waterMat);
 }
@@ -1186,7 +1389,7 @@ function buildScrub() {
   return mesh;
 }
 
-const roadMat = withFade(new THREE.MeshLambertMaterial({ color: 0x55524c }));   // lifted 0.25 m in buildRoad (polygonOffset has no effect here, see LINE_LIFT)
+const roadMat = withFade(new THREE.MeshLambertMaterial({ color: 0x55524c }), false, true);   // lifted 0.25 m in buildRoad (polygonOffset has no effect here, see LINE_LIFT)
 function buildRoad() {
   const xs = [];
   for (let x = -LAND_R; x < ROAD_END; x += Math.min(300, Math.max(6, Math.abs(x) * 0.02))) xs.push(x);
@@ -1218,7 +1421,7 @@ const pitMat = withFade(new THREE.MeshLambertMaterial({ color: 0x8a8b84, side: T
     fadeHook(sh);
     sh.vertexShader = 'varying vec3 vPitW;\n' + sh.vertexShader.replace('#include <project_vertex>', `#include <project_vertex>
       vPitW = (modelMatrix * vec4(transformed, 1.0)).xyz;`);
-    sh.fragmentShader = `varying vec3 vPitW;
+    sh.fragmentShader = `varying vec3 vPitW; uniform float uReal;
       vec3 pitShade() {
         float hw = ${glf(PIT_HALF_W)}, depth = clamp(-vPitW.y / ${glf(TR.depth)}, 0.0, 1.0);
         float sun = smoothstep(-0.25, 0.25, vPitW.y + (vPitW.x + hw) * ${glf(+sunSlope.toFixed(4))});   // above the west rim's shadow line
@@ -1226,7 +1429,7 @@ const pitMat = withFade(new THREE.MeshLambertMaterial({ color: 0x8a8b84, side: T
         float corner = mix(0.65, 1.0, smoothstep(0.0, 3.0, hw - abs(vPitW.x)));   // wall-foot corners collect shadow
         float onFloor = 1.0 - smoothstep(0.0, 1.5, vPitW.y - ${glf(-TR.depth)} - 0.5); // only the deep floor gets the corner term
         float ao = mix(1.0, 0.62, depth) * mix(1.0, corner, onFloor);
-        return mix(vec3(0.52, 0.57, 0.68), vec3(1.0), sun) * ao;                  // cool blue shade, full light in the sun
+        return mix(mix(vec3(0.52, 0.57, 0.68), vec3(0.86, 0.80, 0.72), uReal), vec3(1.0 - 0.25 * uReal), sun) * ao;   // cool blue shade, full light in the sun
       }
     ` + sh.fragmentShader.replace('#include <opaque_fragment>', '#include <opaque_fragment>\n  gl_FragColor.rgb *= pitShade();');
   };
@@ -1243,6 +1446,12 @@ function buildPit() {
   strip(z => [[-W, top], [-W, floor(z)]]);           // west wall
   strip(z => [[-W, floor(z)], [W, floor(z)]]);       // floor: ridge, bucket and exit ramps
   strip(z => [[W, floor(z)], [W, top]]);             // east wall
+  // a lip just under the ground around the rim, so the sea below can't show through the hairline seam
+  const L = TR_HALF_L, o = 1.5, y = top - 0.06;
+  for (const [x0, x1, z0, z1] of [[-W - o, -W, -L - o, L + o], [W, W + o, -L - o, L + o], [-W, W, -L - o, -L], [-W, W, L, L + o]]) {
+    const b = v.length / 3;
+    v.push(x0, y, z0, x0, y, z1, x1, y, z0, x1, y, z1); idx.push(b, b + 1, b + 2, b + 2, b + 1, b + 3);
+  }
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(v, 3));
   g.setIndex(idx); g.computeVertexNormals();
@@ -1252,6 +1461,7 @@ function buildPit() {
 const landscape = new THREE.Group();
 const scrub = buildScrub(), road = buildRoad();
 landscape.add(buildTerrain(), buildWater(), buildPit(), scrub, road);
+landscape.traverse(o => { if (o.isMesh && o.material !== waterMat) o.receiveShadow = true; });
 scene.add(landscape);
 function updateLandscape(hgt, time) {
   const op = 1 - smooth(9000, 60000, hgt);
@@ -1524,7 +1734,7 @@ pGeo.setAttribute('aSize', new THREE.BufferAttribute(pSize, 1));
 const pKindF = new Float32Array(PMAX);   // pKind mirrored for the shaders: each layer draws only its own puffs
 pGeo.setAttribute('aKind', new THREE.BufferAttribute(pKindF, 1));
 const pMat = new THREE.ShaderMaterial({
-  uniforms: { uScale: { value: 1 } },
+  uniforms: { uScale: { value: 1 }, uGain: { value: 1 } },   // uGain: dimmer in the realistic look, where bloom adds the glow
   vertexShader: `#include <common>
     #include <logdepthbuf_pars_vertex>
     attribute vec3 aCol; attribute float aSize; attribute float aKind; varying vec3 vCol; uniform float uScale;
@@ -1533,9 +1743,9 @@ const pMat = new THREE.ShaderMaterial({
       #include <logdepthbuf_vertex>
     }`,
   fragmentShader: `#include <logdepthbuf_pars_fragment>
-    varying vec3 vCol; void main(){
+    varying vec3 vCol; uniform float uGain; void main(){
       #include <logdepthbuf_fragment>
-      float d=length(gl_PointCoord-0.5); if(d>0.5) discard; float a=smoothstep(0.5,0.0,d); gl_FragColor=vec4(vCol*a,1.0); }`,
+      float d=length(gl_PointCoord-0.5); if(d>0.5) discard; float a=smoothstep(0.5,0.0,d); gl_FragColor=vec4(vCol*a*uGain,1.0); }`,
   transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
 });
 const exhaust = new THREE.Points(pGeo, pMat); exhaust.frustumCulled = false; exhaust.visible = false; scene.add(exhaust);
@@ -1599,6 +1809,7 @@ function emit(obj, nozzles, count, speed, size, carry, alt = 0) {
   count = Math.round(count * (1 - 0.6 * smooth(15000, 60000, alt)));   // thinner plume as the air thins
   if (count <= 0) return;
   pBusyUntil = pClock + 2.4; pCleared = false; exhaust.visible = true;
+  LOOK.fire = obj;
   obj.getWorldQuaternion(_q);
   _d.set(0, -1, 0).applyQuaternion(_q);
   for (let n = 0; n < count; n++) {
@@ -1776,6 +1987,7 @@ function updateEngines(dt) {
   }
   SR.heat = F.state === 'orbit' ? retHeat(F.alt, F.vel) : 0;
   updatePlasma(dt, SR.heat);
+  if (LOOK.real) ship.userData.pMats.forEach(m => { m.uniforms.uHeat.value *= 0.55; });   // bloom adds the rest
   const deluge = (F.state === 'count' && F.T > DELUGE_ON) || (F.state === 'flight' && F.T < DELUGE_OFF);
   if (deluge) emitDeluge(dt, F.state === 'count' ? smooth(DELUGE_ON, DELUGE_ON + 0.8, F.T) : 1 - smooth(DELUGE_OFF - 2, DELUGE_OFF, F.T));
   if (dt > 0) M.hot.opacity = (F.T > T_SEP - 2.5 && F.T < T_SEP + 2) ? 0.5 + Math.random() * 0.3 : 0.12;   // hot-stage ring glow (steady while paused)
@@ -2621,7 +2833,7 @@ function perfTick(cpu0) {
   pf.calls.textContent = info.calls; grade(pf.calls, info.calls, 150, 400);
   pf.tris.textContent = fmtK(info.triangles + info.lines + info.points);
   pf.tris.title = `${fmtK(info.triangles)} triangles · ${fmtK(info.lines)} lines · ${fmtK(info.points)} points`;
-  const pr = renderer.getPixelRatio(), w = Math.round(innerWidth * pr), h = Math.round(innerHeight * pr);
+  const pr = renderer.getPixelRatio() * (LOOK.real ? LOOK.scale : 1), w = Math.round(innerWidth * pr), h = Math.round(innerHeight * pr);
   pf.res.textContent = `${w}×${h} @${pr.toFixed(pr % 1 ? 1 : 0)}x`;
   let live = 0; for (let i = 0; i < PMAX; i++) if (pLife[i] > 0) live++;
   pf.part.textContent = fmtK(live);
@@ -2680,8 +2892,9 @@ function updateWorld(hgt, dt) {
   updateSkyAndEarth(hgt);
   // from orbit the launch site is a speck that would draw on top of the globe: hide it up there
   const siteVis = hgt < 80000;
-  groundLines.visible = olm.visible = trench.visible = tower.visible = farm.visible = siteVis;
-  dims.visible = siteVis && dimsWanted && showLabels; pulse.visible = siteVis && !reduceMotion;
+  olm.visible = trench.visible = tower.visible = farm.visible = siteVis;
+  groundLines.visible = siteVis && !LOOK.real;
+  dims.visible = siteVis && dimsWanted && showLabels; pulse.visible = siteVis && !reduceMotion && !LOOK.real;
   if (BST.phase === 'caught') booster.visible = siteVis || (follow && followWho === 'booster');
   else booster.visible = true;
   const far = 120000 + hgt * 1.5;
@@ -2693,6 +2906,137 @@ function updateWorld(hgt, dt) {
     pulse.scale.setScalar(14 + pulseT * 120);
     pulse.material.opacity = 0.5 * (1 - pulseT);
   } else pulse.visible = false;
+}
+
+/* ---------- realistic look ----------
+   Draws the same two passes into an off-screen HDR picture, then: bloom (bright pixels blurred through a chain of
+   ever smaller copies and added back), exposure, a filmic tone curve and a little dither. The scene is written in
+   display values, so the finishing shaders convert to linear light first and back at the end. */
+const post = (() => {
+  const LEVELS = COARSE ? 4 : 5;
+  const cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1), tri = new THREE.BufferGeometry();
+  tri.setAttribute('position', new THREE.Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3));
+  const quad = new THREE.Mesh(tri); quad.frustumCulled = false;
+  const pass = (uniforms, frag, extra) => new THREE.ShaderMaterial({ uniforms, depthTest: false, depthWrite: false, ...extra,
+    vertexShader: 'varying vec2 vUv; void main(){ vUv = position.xy * 0.5 + 0.5; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+    fragmentShader: 'varying vec2 vUv; uniform sampler2D uTex; uniform vec2 uPx;\n' + frag });
+  // brightest parts only on the first step; weighting by brightness stops single hot pixels from flashing
+  const down = pass({ uTex: { value: null }, uPx: { value: new THREE.Vector2() }, uFirst: { value: 0 } }, `uniform float uFirst;
+    vec4 tap(vec2 o) {
+      vec3 c = max(texture2D(uTex, vUv + o * uPx).rgb, 0.0);
+      if (uFirst < 0.5) return vec4(c, 1.0);
+      c = min(pow(c, vec3(2.2)), vec3(14.0));
+      float l = max(c.r, max(c.g, c.b)); c *= smoothstep(0.9, 2.2, l);
+      return vec4(c, 1.0) / (1.0 + l);
+    }
+    void main(){ vec4 s = tap(vec2(0.0)) * 4.0 + tap(vec2(-1.0)) + tap(vec2(1.0)) + tap(vec2(-1.0, 1.0)) + tap(vec2(1.0, -1.0)); gl_FragColor = vec4(s.rgb / s.a, 1.0); }`);
+  const up = pass({ uTex: { value: null }, uPx: { value: new THREE.Vector2() } }, `
+    void main(){ vec3 c = vec3(0.0);
+      for (int x = -1; x <= 1; x++) for (int y = -1; y <= 1; y++) c += texture2D(uTex, vUv + vec2(x, y) * uPx).rgb * (x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0);
+      gl_FragColor = vec4(c / 16.0, 1.0); }`, { transparent: true, blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor });
+  const finish = pass({ uTex: { value: null }, uPx: { value: new THREE.Vector2() }, uBloom: { value: null } }, `uniform sampler2D uBloom;
+    vec3 film(vec3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }   // ACES-style curve (Narkowicz fit)
+    void main(){
+      vec3 c = pow(max(texture2D(uTex, vUv).rgb, 0.0), vec3(2.2)) + texture2D(uBloom, vUv).rgb * ${glf(0.16 / LEVELS * 5)};
+      c = pow(film(c * 0.92), vec3(1.0 / 2.2));
+      c += (fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5) / 255.0;   // hides banding in the sky
+      gl_FragColor = vec4(c, 1.0);
+    }`);
+  const hdr = renderer.extensions.has('EXT_color_buffer_float') || renderer.extensions.has('EXT_color_buffer_half_float');
+  const type = hdr ? THREE.HalfFloatType : THREE.UnsignedByteType;
+  let main = null, mips = [];
+  const run = (mat, target) => { quad.material = mat; renderer.setRenderTarget(target); renderer.render(quad, cam); };
+  function free() { [main, ...mips].forEach(t => t && t.dispose()); main = null; mips = []; }
+  return {
+    free,
+    begin() {   // the picture the scene is drawn into, (re)made when the window or render scale changes
+      const pr = renderer.getPixelRatio() * LOOK.scale, w = Math.max(1, Math.round(innerWidth * pr)), h = Math.max(1, Math.round(innerHeight * pr));
+      if (!main || main.width !== w || main.height !== h) {
+        free();
+        main = new THREE.WebGLRenderTarget(w, h, { type, samples: 4 });
+        for (let i = 1; i <= LEVELS; i++) mips.push(new THREE.WebGLRenderTarget(Math.max(1, w >> i), Math.max(1, h >> i), { type, depthBuffer: false }));
+      }
+      renderer.setRenderTarget(main);
+    },
+    end() {
+      mips.forEach((t, i) => {
+        const src = i ? mips[i - 1] : main;
+        down.uniforms.uTex.value = src.texture; down.uniforms.uPx.value.set(1 / src.width, 1 / src.height); down.uniforms.uFirst.value = i ? 0 : 1;
+        run(down, t);
+      });
+      for (let i = LEVELS - 1; i > 0; i--) { up.uniforms.uTex.value = mips[i].texture; up.uniforms.uPx.value.set(1 / mips[i].width, 1 / mips[i].height); run(up, mips[i - 1]); }
+      finish.uniforms.uTex.value = main.texture; finish.uniforms.uBloom.value = mips[0].texture;
+      run(finish, null);
+    },
+  };
+})();
+
+/* Reflections and sky light come from the page's own sky (chapter 6) rather than a downloaded HDRI photo, so they
+   always match what is on screen: golden hour at the pad, black space over a lit Earth in orbit, dark on the night side. */
+const skyMap = { pm: null, rt: null, key: '', at: 0, up: new V3(), scene: new THREE.Scene() };
+const envDay = { value: 1 };   // 1 in sunlight, 0 in Earth's shadow
+skyMap.scene.add(new THREE.Mesh(new THREE.SphereGeometry(10, 32, 16), new THREE.ShaderMaterial({
+  side: THREE.BackSide, depthWrite: false, depthTest: false, uniforms: { ...skyMat.uniforms, uDay: envDay }, vertexShader: skyMat.vertexShader,
+  fragmentShader: skyMat.fragmentShader.replace('varying vec3 vDir;', 'varying vec3 vDir; uniform float uDay;')
+    .replace('pow(s, 2200.0) * 4.0', '0.0')   // the sun itself is a separate light
+    .replace('gl_FragColor = vec4(col, 1.0);', `
+      vec3 below = mix(vec3(0.42, 0.36, 0.28), vec3(0.34, 0.50, 0.68) * uDay + vec3(0.02, 0.03, 0.05), uSpace);   // the ground, or the globe from space
+      col = mix(col, below, 1.0 - smoothstep(uDip - 0.06, uDip, e));
+      gl_FragColor = vec4(pow(max(col, 0.0), vec3(2.2)) * mix(1.0, 0.25 + 0.75 * uDay, uSpace), 1.0);`) })));
+function makeSkyMap(now) {
+  const u = skyMat.uniforms, key = [u.uSpace.value, u.uDip.value, envDay.value].map(v => Math.round(v * 14)).join();
+  if (skyMap.rt && ((key === skyMap.key && skyMap.up.dot(u.uUp.value) > 0.995) || now - skyMap.at < 400)) return;
+  skyMap.pm ??= new THREE.PMREMGenerator(renderer);
+  const old = skyMap.rt;
+  skyMap.rt = skyMap.pm.fromScene(skyMap.scene, 0, 0.1, 100, { size: COARSE ? 64 : 128 });
+  skyMap.key = key; skyMap.at = now; skyMap.up.copy(u.uUp.value);
+  scene.environment = skyMap.rt.texture;
+  if (old) old.dispose();
+}
+
+/* engine light on the pad, trench and vehicles; only exists in the realistic look */
+const fireLight = new THREE.PointLight(0xff9a4a, 0, 900, 2); fireLight.visible = false; scene.add(fireLight);
+const _look = new V3();
+let shadowKey = '';
+function updateLook(now) {
+  // sunlight fades out in Earth's shadow; a little is kept so the ship never disappears on the night side
+  _look.copy(camera.position).sub(EC);
+  const along = _look.dot(SUN_DIR), off = Math.sqrt(Math.max(0, _look.lengthSq() - along * along));
+  envDay.value = along > 0 ? 1 : smooth(EARTH_R_M - 20000, EARTH_R_M + 60000, off);
+  sunLight.intensity = 1.25 * Math.PI * (0.1 + 0.9 * envDay.value);
+  makeSkyMap(now);
+  REAL.hot.emissiveIntensity = Math.max(0, (M.hot.opacity - 0.12) * 9);
+  if (LOOK.fire && !paused) {
+    fireLight.position.set(0, -14, 0).applyMatrix4(LOOK.fire.matrixWorld);
+    fireLight.intensity = 9000 * (0.85 + Math.random() * 0.3);
+  } else if (!paused) fireLight.intensity *= 0.8;
+  // shadows are only redrawn when something that casts one has moved
+  const r = v => Math.round(v * 50), high = v => r(Math.min(v, 900));
+  const key = [stack.position.x, stack.rotation.y, stack.rotation.z, ship.position.y, booster.position.x, armS.chop * 40, armS.qd * 40, armS.close * 40, carriageOffset()].map(r)
+    .concat(high(stack.position.y), high(booster.position.y), F.state).join();
+  if (key !== shadowKey) { shadowKey = key; renderer.shadowMap.needsUpdate = true; }
+}
+
+const slow = { n: 0, ms: 0 };   // frame times since the last check (easeResolution)
+function setLook(real) {
+  LOOK.real = real; realU.value = real ? 1 : 0;
+  lookBtn.setAttribute('aria-pressed', real);
+  LOOK.skins.forEach(({ o, bp, real: rm }) => { const m = real ? rm : bp; if (m) o.material = m; o.visible = !!m; });
+  sunLight.castShadow = fireLight.visible = real; pMat.uniforms.uGain.value = real ? 0.4 : 1;
+  shadowKey = ''; LOOK.scale = 1; slow.n = slow.ms = 0;
+  if (!real) { sunLight.intensity = 1.25 * Math.PI; scene.environment = null; skyMap.rt?.dispose(); skyMap.rt = null; post.free(); }
+  resize();
+  try { localStorage.setItem('look', real ? 'real' : 'blueprint'); } catch { /* storage blocked: the choice just isn't remembered */ }
+}
+lookBtn.addEventListener('click', () => { setLook(!LOOK.real); lastPoke = performance.now(); });
+
+/* keep the realistic look smooth: if frames run well over budget for a while, draw at a lower resolution */
+function easeResolution(ms) {
+  if (!LOOK.real || calm || capped || ms > 400 || document.hidden) return;
+  slow.n++; slow.ms += ms;
+  if (slow.n < 45) return;
+  if (slow.ms / slow.n > 1300 / MAX_FPS && LOOK.scale > 0.55) { LOOK.scale = Math.max(0.55, LOOK.scale - 0.15); resize(); }
+  slow.n = slow.ms = 0;
 }
 
 /* two passes (Earth in km, then the site and vehicles in metres), with launch shake on top */
@@ -2707,10 +3051,12 @@ function draw() {
   camE.position.copy(camera.position).multiplyScalar(0.001);
   camE.quaternion.copy(camera.quaternion);
   sky.position.copy(camE.position); stars.position.copy(camE.position);
+  if (LOOK.real) { updateLook(lastDraw); post.begin(); }
   renderer.clear();
   renderer.render(earthScene, camE);
   renderer.clearDepth();
   renderer.render(scene, camera);
+  if (LOOK.real) post.end();
   if (shook) camera.position.sub(shook);
 }
 
@@ -2720,7 +3066,8 @@ function frame() {
   capped = !calm && lastHgt > 100000;   // in orbit things move slowly: 30 fps looks the same and halves the work
   const minGap = 1000 / ((calm || capped) ? Math.min(30, MAX_FPS) : MAX_FPS) - 4;   // −4 ms so a 60 Hz screen lands on every 2nd refresh
   if (now - lastDraw < minGap) { requestAnimationFrame(frame); return; }
-  lastDraw = now;
+  easeResolution(now - lastDraw);
+  lastDraw = now; LOOK.fire = null;
   renderer.info.reset();
   const realDt = Math.min((now - lastTick) / 1000, 0.05);   // seconds since the last drawn frame
   lastTick = now;
@@ -2745,11 +3092,13 @@ function resize() {
   renderer.setPixelRatio(pixelRatio());   // picks up moving to another monitor or zooming
   renderer.setSize(innerWidth, innerHeight);
   camera.aspect = camE.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); camE.updateProjectionMatrix();
-  lightsMat.uniforms.uPx.value = renderer.getPixelRatio();
-  pMat.uniforms.uScale.value = innerHeight * renderer.getPixelRatio() / (2 * Math.tan(camera.fov * Math.PI / 360));
+  const px = renderer.getPixelRatio() * (LOOK.real ? LOOK.scale : 1);   // the realistic look can draw at a lower resolution
+  lightsMat.uniforms.uPx.value = px;
+  pMat.uniforms.uScale.value = innerHeight * px / (2 * Math.tan(camera.fov * Math.PI / 360));
 }
 addEventListener('resize', resize);
 resize();
+try { if (localStorage.getItem('look') === 'real') setLook(true); } catch { /* storage blocked: start in blueprint */ }
 requestAnimationFrame(frame);
 window.__booted = true;   // tells the boot guard (top of this file) that startup succeeded
 }

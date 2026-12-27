@@ -1,6 +1,6 @@
 # Starbase Pad Blueprint
 
-An interactive 3D blueprint of the Starship launch site at Starbase, Texas, with the Pad 2 launch mount and flame trench. It's drawn as a glowing technical drawing over a golden-hour Boca Chica landscape. You can run a full mission, from steam billowing out of the trench at ignition through liftoff, Max-Q, hot staging, Super Heavy's boostback and tower catch, Starship's climb to a 200 km orbit over a round Earth, one sped-up orbit, re-entry and Starship's own tower catch.
+An interactive 3D blueprint of the Starship launch site at Starbase, Texas, with the Pad 2 launch mount and flame trench. It's drawn as a glowing technical drawing over a golden-hour Boca Chica landscape. You can run a full mission, from steam billowing out of the trench at ignition through liftoff, Max-Q, hot staging, Super Heavy's boostback and tower catch, Starship's climb to a 200 km orbit over a round Earth, one sped-up orbit, re-entry and Starship's own tower catch. A **Realistic** button swaps the drawing for a steel, sunlit version of the same scene.
 
 It's a single web page (`index.html`) plus a local copy of [three.js](https://threejs.org) r187. There's no build step and nothing to install.
 
@@ -26,6 +26,7 @@ If the page can't start, it explains why instead of staying blank. It catches th
 | Pause / resume | P | Pause button |
 | Slow down / speed up time (×1, ×5, ×20; ×200 while coasting in orbit) | − / + buttons | − / + buttons |
 | Inspect a part | Click it | Tap it |
+| Switch between the blueprint and realistic looks | Realistic button (Camera panel) | Realistic button |
 
 The **Camera** panel has preset views, follow ship / follow booster, the stage-separation view, callouts with dimension lines, the vehicle data sheet and the performance monitor.
 
@@ -44,7 +45,7 @@ README.md
 The script is split into 11 numbered chapters. There's a table of contents at the top of the script.
 
 1. **Setup**: renderer, the two scenes (Earth in kilometres, site in metres), cameras, sun, `SPEC` (every vehicle and site figure), shared math, and the **shared state** block. Every variable or page element used by more than one chapter is declared in that block.
-2. **Drawing kit**: blueprint materials, shape helpers, `LINE_LIFT`.
+2. **Drawing kit**: blueprint materials, realistic materials (`SURF`, `REAL`, `SKIN`), shape helpers, `LINE_LIFT`.
 3. **Vehicle**: Super Heavy and Starship models, sized from `SPEC`.
 4. **Launch site**: Pad 2 launch mount and flame trench, tower and chopsticks, tank farm, pad lines. It then merges fixed parts into a few draw calls (`bake()`).
 5. **Landscape**: terrain, dunes, beach, Gulf water shader, the solid flame-trench pit, scrub, road.
@@ -53,7 +54,7 @@ The script is split into 11 numbered chapters. There's a table of contents at th
 8. **Flight**: countdown events, scripted ship ascent, simulated booster return, Starship's scripted orbit and return, launch controls.
 9. **Camera**: preset views, follow-orbit, look / move / fly.
 10. **Interface**: callouts, part inspector, telemetry, vehicle data sheet, performance monitor.
-11. **Main loop**: runs one frame, with a frame-rate cap and a calm mode that saves power.
+11. **Main loop**: the realistic look (`post`, `makeSkyMap`, `updateLook`, `setLook`), then one frame, with a frame-rate cap and a calm mode that saves power.
 
 The coastline data (Natural Earth 1:50m land) sits in a `<script type="text/plain" id="land-data">` block at the end of the file.
 
@@ -134,6 +135,24 @@ How it's built:
 
 **Verified** in headless Chromium: the whole return runs from orbit insertion to the catch with no console errors, at the automatic time warps and with jumps to each phase. Close-ups confirm the catch pins rest on the arms with the ship 8 m above the booster. ESLint reports 0 findings.
 
+### Blueprint / Realistic looks (December 2026)
+
+The **Realistic** button switches the whole scene, and the page remembers the choice. Blueprint stays the default and still draws straight to the screen as before.
+
+What the realistic look adds:
+- **Physically based materials** with metalness, roughness and surface bumps: welded stainless steel, hexagonal heat-shield tiles, Raptor metal, painted steel, concrete and white tanks. The detail is computed in the shaders (`SURF`, chapter 2), so there are no texture files to download. Each detail fades out before it gets smaller than a pixel.
+- **Solid structures.** The drawing's lattices become steel: tower, chopsticks, quick-disconnect arm, grid fins and hot-stage struts (`beams()`).
+- **Reflections and sky light from the page's own sky** (`makeSkyMap`) instead of a downloaded HDRI photo, so they always match: sunset at the pad, black space over a lit Earth in orbit, dark in Earth's shadow.
+- **Shadows** from the low sun, redrawn only when something moves, plus soft contact shade around the tower base and tanks. The engines light up the pad at ignition.
+- **HDR finishing** (`post`): 4x MSAA, bloom on the brightest parts, a filmic tone curve and a little dither against banding.
+- **Ground and sea:** soil detail, concrete slabs with joints, and water that mirrors the sky.
+
+**Speed.** If frames run well over budget, the realistic look lowers its render resolution in steps, down to 55%; switching looks resets it. Touch devices get a smaller shadow map, a smaller sky map and one less bloom step.
+
+**Left out on purpose:** temporal anti-aliasing and motion blur (three.js's WebGL renderer has no built-in version, and every custom shader would need motion data), and screen-space reflections (costly, and they break with the page's two-pass depth).
+
+**Verified** in headless Chromium: pad, ignition, staging, orbit, re-entry, landing burn and catch, desktop and phone sizes, with no console errors. Clicking parts, stage separation, reset, repeated switching and reloading all work. Blueprint matches the previous version pixel for pixel in two test views, apart from the moving waves and a hairline crack along the trench rim that is now sealed. Real GPU and phone frame rates were not measured.
+
 ## Where it stands, and what's next
 
 The page works, loads its engine from the repo, and the issues found in the review are fixed. These suggestions from the review were **not** part of this round:
@@ -149,6 +168,7 @@ The page works, loads its engine from the repo, and the issues found in the revi
 - **Chapters still reach into each other.** The flight chapter updates interface panels and camera state directly. A few small `ui.*` / `cam.*` functions would make the boundaries clean.
 - **Steam and water on phones.** Steam puffs can be up to 140 px across on phones (260 px on desktop), and the deluge adds up to 3,000 small droplets during the countdown. Check the performance panel on a real phone during liftoff; if frames drop, lower `uCap`, the steam count or the deluge rate in `emitDeluge`.
 - **Steam draw order.** Steam puffs aren't sorted by distance, so overlapping edges can occasionally pop.
+- **The realistic look on real devices.** Its frame rate has only been tried on a software renderer. Check the performance panel on a phone at liftoff; `LEVELS` and `samples` in `post`, and `mapSize` in chapter 1, are the first things to lower.
 - **The return on phones.** The re-entry plasma adds up to 600 glowing particles and two see-through shells. Check the frame rate on a real phone during re-entry.
 - **Return ideas:** rotate Earth for real and plan the orbit to match, lower the ship onto the booster after the catch so the full stack stands on the pad again, or add a "skip to return" button.
 - **Smaller items.**
@@ -171,7 +191,7 @@ For r187 with esbuild 0.28.2, the SHA-256 of `three.module.min.js` is `07db7ffc6
 
 ## Rolling back
 
-The original upload is commit `dfa829d`, the version before Pad 2 was added is commit `2dd257e`, and the version before Starship's return is commit `c94b426`. To restore just the original page:
+The original upload is commit `dfa829d`, the version before Pad 2 was added is commit `2dd257e`, the version before Starship's return is commit `c94b426`, and the version before the realistic look is commit `f712562`. To restore just the original page:
 
 ```bash
 git checkout dfa829d -- index.html
