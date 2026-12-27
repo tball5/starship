@@ -25,6 +25,7 @@ If the page can't start, it explains why instead of staying blank. It catches th
 | Fly | W A S D, arrow keys, Q / E down / up, Shift for speed | — |
 | Pause / resume | P | Pause button |
 | Slow down / speed up time (×1, ×5, ×20; ×200 while coasting in orbit) | − / + buttons | − / + buttons |
+| Skip ahead during the orbit and return | Skip button (Launch control) | Skip button |
 | Inspect a part | Click it | Tap it |
 | Switch between the blueprint and realistic looks | Realistic button (Camera panel) | Realistic button |
 
@@ -128,12 +129,18 @@ The mission no longer ends in orbit. After orbit insertion the ship flies once a
 How it's built:
 - **A script, like the ascent.** The ship's altitude and ground speed against time since the deorbit burn are knots on smooth curves (`RET_A`, `RET_VG` in chapter 8), shaped after the Space Shuttle's entry and Starship's test flights. The remaining distance is the integral of the ground speed, and the deorbit burn starts exactly that far from the tower, so the ship always arrives at the catch point. The timeline's key moments are `TAU` in chapter 1.
 - **Earth doesn't turn in this simulation,** so one orbit brings the ship back over Starbase. In reality Earth turns about 22° per orbit, and a return to the launch site takes more planning. The ship info panel says so.
-- **Attitude** (`retAttitude`): nose 70° up into the airflow while hypersonic, flat once slow, then the flip. The ship rolls during the deorbit prep so its heat shield faces the direction of travel and its catch pins line up with the arms.
+- **Attitude** (`retAttitude`): the belly always meets the wind. The ship's axis stays 70° off its path (85° in the final drop), so the nose is 70° up at entry, about 50° at 18 km, and nearly flat once the ship is falling straight down. Then comes the flip. The ship rolls during the deorbit prep so its heat shield faces the direction of travel and its catch pins line up with the arms.
 - **New model parts:** the four flaps now swing on hinges (they were merged into the hull before), there are two catch pins, and there's a plasma glow made of two additive shells plus a small particle stream that rides with the ship, so it looks the same at any time warp.
 - **Time warp:** a ×200 step, allowed only while coasting in orbit. Everywhere else time is capped at ×20. The return sets the warp itself at each phase, and you can still change it.
 - **Camera:** a new whole-globe view pivots on Earth's centre, with the orbit's axis as "up". It sits 25° off the orbit plane, so the orbit reads as a ring and the deorbit point is on the near side. The camera swings around the globe on the way in and out, never through it. Drag turns the globe and scroll zooms. Follow ship takes you back.
 
 **Verified** in headless Chromium: the whole return runs from orbit insertion to the catch with no console errors, at the automatic time warps and with jumps to each phase. Close-ups confirm the catch pins rest on the arms with the ship 8 m above the booster. ESLint reports 0 findings.
+
+### Skip button and descent fix (December 2026)
+
+- **Skip button.** Once the ship is in orbit, a button beside Pause jumps to the next big moment: **Skip to deorbit**, **Skip to re-entry**, then **Skip to landing** (the last seconds of the belly-flop). It runs the same simulation without drawing it (`skipAhead`, chapter 8), so the log, the booster's set-down and the flight path match a flight you watched. The jump dips to black and cuts to the ship. The stops are in `SKIPS`.
+- **Descent attitude.** Between about 34 km and 8 km the ship used to tip flat while still moving fast sideways, so it briefly flew nose-first like an airplane. The heat shield now stays within 20° of the airflow from entry until the flip.
+- **Night side.** In the realistic look the ship is easier to see in Earth's shadow, where the deorbit burn happens.
 
 ### Blueprint / Realistic looks (December 2026)
 
@@ -170,7 +177,7 @@ The page works, loads its engine from the repo, and the issues found in the revi
 - **Steam draw order.** Steam puffs aren't sorted by distance, so overlapping edges can occasionally pop.
 - **The realistic look on real devices.** Its frame rate has only been tried on a software renderer. Check the performance panel on a phone at liftoff; `LEVELS` and `samples` in `post`, and `mapSize` in chapter 1, are the first things to lower.
 - **The return on phones.** The re-entry plasma adds up to 600 glowing particles and two see-through shells. Check the frame rate on a real phone during re-entry.
-- **Return ideas:** rotate Earth for real and plan the orbit to match, lower the ship onto the booster after the catch so the full stack stands on the pad again, or add a "skip to return" button.
+- **Return ideas:** rotate Earth for real and plan the orbit to match, or lower the ship onto the booster after the catch so the full stack stands on the pad again.
 - **Smaller items.**
   - `INFO` entries are unlabeled arrays (`[eyebrow, title, body, rows]`) and would read better as objects.
   - The two `<style>` blocks should be merged.
@@ -191,7 +198,7 @@ For r187 with esbuild 0.28.2, the SHA-256 of `three.module.min.js` is `07db7ffc6
 
 ## Rolling back
 
-The original upload is commit `dfa829d`, the version before Pad 2 was added is commit `2dd257e`, the version before Starship's return is commit `c94b426`, and the version before the realistic look is commit `f712562`. To restore just the original page:
+The original upload is commit `dfa829d`, the version before Pad 2 was added is commit `2dd257e`, the version before Starship's return is commit `c94b426`, the version before the realistic look is commit `f712562`, and the version before the skip button is commit `d6a06c6`. To restore just the original page:
 
 ```bash
 git checkout dfa829d -- index.html

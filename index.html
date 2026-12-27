@@ -70,6 +70,9 @@ h2{font-family:var(--display);font-weight:600;font-size:13px;letter-spacing:.14e
 .views .stack button,.views .grid2 button{width:100%;text-align:left}
 .views .hint{margin:2px 0 0;line-height:1.5}
 .btnrow{display:flex;flex-wrap:wrap;gap:6px}
+.skip{color:var(--go);border-color:var(--go)}
+.cut{position:fixed;inset:0;background:#000;opacity:0;pointer-events:none;transition:opacity .22s}
+.cut.on{opacity:1}
 .speed{display:flex;align-items:stretch;border:1px solid var(--rule)}
 .speed button{border:0;padding:8px 11px;font-size:13px}
 .speed span{min-width:34px;display:grid;place-items:center;font-size:11px;font-weight:600;letter-spacing:.06em;
@@ -213,6 +216,7 @@ button.primary.reset{border-color:var(--accent);color:var(--accent)}
   </dl>
 </section>
 
+<div class="cut" id="cut"></div>
 <div class="hud">
   <section class="panel mission" aria-label="Launch control">
     <div class="eyebrow">Starbase, TX · Orbital launch site</div>
@@ -221,6 +225,7 @@ button.primary.reset{border-color:var(--accent);color:var(--accent)}
     <div class="btnrow">
       <button class="primary" id="goBtn">Start countdown</button>
       <button id="pauseBtn" disabled aria-pressed="false">Pause</button>
+      <button id="skipBtn" class="skip" hidden></button>
       <div class="speed" role="group" aria-label="Time speed">
         <button id="slowBtn" disabled aria-label="Slower">−</button>
         <span id="warpLbl">×1</span>
@@ -445,7 +450,7 @@ let calm = false, capped = false;                           // drawing at the 30
 /* page elements, looked up once */
 const $ = id => document.getElementById(id);
 const ui = {
-  clock: $('clock'), status: $('status'), go: $('goBtn'), pause: $('pauseBtn'), log: $('log'),
+  clock: $('clock'), status: $('status'), go: $('goBtn'), pause: $('pauseBtn'), skip: $('skipBtn'), cut: $('cut'), log: $('log'),
   slow: $('slowBtn'), fast: $('fastBtn'), warpLbl: $('warpLbl'),
   alt: $('tAlt'), vel: $('tVel'), down: $('tDown'), pitch: $('tPitch'), stage: $('tStage'), phase: $('tPhase'), bar: $('propBar'),
 };
@@ -2063,9 +2068,10 @@ const RAD = Math.PI / 180;
    heat shield (+z on the model) from facing south on the way up to facing the direction of travel for re-entry. */
 function retAttitude(tau, vh, vv) {
   const gam = Math.atan2(vv, Math.max(vh, 1e-3));                                  // flight-path angle (negative going down)
-  const aoa = (70 + 20 * (1 - smooth(400, 2500, vh))) * RAD;                         // 70° nose-up when hypersonic, 90° (flat) when slow
-  // belly into the wind while fast; once slow, the ship falls flat (belly-down, nose slightly up) whatever its path
-  const entry = Math.PI / 2 - (gam + aoa) * (1 - smooth(1400, 350, vh)) - 0.08 * smooth(1400, 350, vh);
+  // the belly always meets the wind: the ship's axis stays 70° off its path, so the nose comes down only as the path
+  // steepens (70° up at entry, ~50° at 18 km, nearly flat once it is falling straight down at the tower)
+  const aoa = (70 + 15 * smooth(40 * RAD, 80 * RAD, -gam)) * RAD;
+  const entry = Math.PI / 2 - (gam + aoa);
   let a;
   if (tau < 0) a = Math.PI / 2 - Math.PI * smooth(TAU.prep + 20, -20, tau);           // turn engines-first for the burn
   else if (tau < TAU.burnEnd + 10) a = -Math.PI / 2;
@@ -2321,7 +2327,7 @@ function resetPad() {
   armT.chop = 0; armT.qd = 0; armT.close = 0;
   pLife.fill(0); pBusyUntil = pClock;
   shipTrail.clear(); boosterTrail.clear(); orbitTrail.clear();
-  setWarp(1, true);
+  setWarp(1, true); updateSkip();
   ui.stage.innerHTML = '1<small>booster</small>';
   setPhase('Pad'); setStatus('Vehicle safed · on pad');
   setGoButton('start'); setPadControlsEnabled(true);
@@ -2377,8 +2383,44 @@ function setWarp(w, lock = false) {
 ui.slow.addEventListener('click', () => setWarp(WARPS[Math.max(0, WARPS.indexOf(F.warp) - 1)]));
 ui.fast.addEventListener('click', () => setWarp(Math.min(warpCap(), WARPS[Math.min(WARPS.length - 1, WARPS.indexOf(F.warp) + 1)])));
 
+/* Skip button: on the way round and home it jumps to the next big moment. It runs the same simulation, just without
+   drawing it, so the log, the booster's set-down and the flight path come out as if you had watched. */
+const SKIPS = [   // [offered until τ, label, lands at τ]
+  [TAU.prep, 'Skip to deorbit', TAU.prep],
+  [TAU.ei, 'Skip to re-entry', TAU.ei],
+  [TAU.final - 40, 'Skip to landing', TAU.final - 40],
+];
+const nextSkip = () => (F.state === 'orbit' && SR.t0 !== null && BST.phase === 'caught' ? SKIPS.find(k => F.T - SR.t0 < k[0] - 5) : undefined);
+function updateSkip() {
+  const k = nextSkip(), label = k ? k[1] : '';
+  if (ui.skip.textContent !== label) { ui.skip.textContent = label; ui.skip.hidden = !k; }
+}
+function skipAhead() {
+  const k = nextSkip();
+  if (!k) return;
+  if (paused) setPaused(false);
+  const end = SR.t0 + k[2];
+  for (let n = 1; F.T < end && F.state === 'orbit'; n++) {
+    const h = Math.min(0.25, end - F.T + 1e-6);
+    F.T += h; physics(h); runEvents();
+    if (n % 25 === 0) pushOrbitTrail();
+  }
+  booster.position.copy(BST.pos);
+  pLife.fill(0); plLife.fill(0);   // no exhaust or plasma left hanging where the ship used to be
+  cutToShip(); updateSkip();
+}
+ui.skip.addEventListener('click', () => {
+  if (reduceMotion) { skipAhead(); return; }
+  ui.cut.classList.add('on'); ui.skip.disabled = true;   // dip to black, so the jump reads as a film cut
+  setTimeout(() => { skipAhead(); ui.skip.disabled = false; ui.cut.classList.remove('on'); }, 240);
+});
+
 /* advance the countdown / flight by one frame of simulation time */
 const _trailPt = new V3();
+function pushOrbitTrail() {   // the orbit and the way home, traced at the ship's centre
+  const r = EARTH_R_M + F.alt;
+  orbitTrail.push(_trailPt.set(r * Math.sin(F.theta), r * Math.cos(F.theta) - EARTH_R_M, 0));
+}
 function stepFlight(dt) {
   if (F.state === 'count') {
     F.T += dt; runEvents();
@@ -2389,10 +2431,7 @@ function stepFlight(dt) {
     if (F.staged) { booster.position.copy(BST.pos); booster.rotation.set(0, 0, -BST.rot); }
     if (!F.staged) shipTrail.push(stack.position);   // the grey trail only covers the climb to separation
     if (F.staged && BST.phase !== 'caught') boosterTrail.push(BST.pos);
-    if (F.state !== 'flight') {                       // the orbit and the way home, traced at the ship's centre
-      const r = EARTH_R_M + F.alt;
-      orbitTrail.push(_trailPt.set(r * Math.sin(F.theta), r * Math.cos(F.theta) - EARTH_R_M, 0));
-    }
+    if (F.state !== 'flight') pushOrbitTrail();
     if (F.warp > warpCap()) setWarp(warpCap());      // leaving a coast: never stay above the cap
     else if (!ui.fast.disabled !== (F.warp < warpCap())) setWarp(F.warp);   // refresh the + button when the cap changes
   }
@@ -2587,6 +2626,13 @@ function setFollow(on, who = followWho) {
   follow = on; followWho = who;
   followBtn.setAttribute('aria-pressed', on && who === 'ship');
   followBstBtn.setAttribute('aria-pressed', on && who === 'booster');
+}
+/* follow the ship from right beside it, with no glide: used when the simulation jumps ahead */
+function cutToShip() {
+  if (!(follow && followWho === 'ship') || retargetPending || posLag.length() > 1000 || orbitOff.length() > 5000) orbitOff.set(-150, 40, 175);
+  setFollow(true, 'ship');
+  fly = orbitGoal = null; retargetPending = false; wasOrbiting = true; upBlend = 0;
+  posLag.set(0, 0, 0); centerLag.set(0, 0, 0);
 }
 function freeCam() {
   if (follow) setFollow(false);
@@ -2856,6 +2902,7 @@ function updateHud(realDt) {
   telemTick += realDt;
   if (telemTick > 0.08) {
     telemTick = 0;
+    updateSkip();
     if (F.state !== 'idle') ui.clock.textContent = fmtT(F.T);
     else ui.clock.textContent = 'T−00:00:10';
     ui.clock.classList.toggle('live', F.state !== 'idle');
@@ -2982,7 +3029,7 @@ skyMap.scene.add(new THREE.Mesh(new THREE.SphereGeometry(10, 32, 16), new THREE.
     .replace('gl_FragColor = vec4(col, 1.0);', `
       vec3 below = mix(vec3(0.42, 0.36, 0.28), vec3(0.34, 0.50, 0.68) * uDay + vec3(0.02, 0.03, 0.05), uSpace);   // the ground, or the globe from space
       col = mix(col, below, 1.0 - smoothstep(uDip - 0.06, uDip, e));
-      gl_FragColor = vec4(pow(max(col, 0.0), vec3(2.2)) * mix(1.0, 0.25 + 0.75 * uDay, uSpace), 1.0);`) })));
+      gl_FragColor = vec4(pow(max(col, 0.0), vec3(2.2)) * mix(1.0, 0.6 + 0.4 * uDay, uSpace), 1.0);`) })));
 function makeSkyMap(now) {
   const u = skyMat.uniforms, key = [u.uSpace.value, u.uDip.value, envDay.value].map(v => Math.round(v * 14)).join();
   if (skyMap.rt && ((key === skyMap.key && skyMap.up.dot(u.uUp.value) > 0.995) || now - skyMap.at < 400)) return;
@@ -2999,11 +3046,11 @@ const fireLight = new THREE.PointLight(0xff9a4a, 0, 900, 2); fireLight.visible =
 const _look = new V3();
 let shadowKey = '';
 function updateLook(now) {
-  // sunlight fades out in Earth's shadow; a little is kept so the ship never disappears on the night side
+  // sunlight fades out in Earth's shadow; some is kept, like strong moonlight, so the ship stays visible on the night side
   _look.copy(camera.position).sub(EC);
   const along = _look.dot(SUN_DIR), off = Math.sqrt(Math.max(0, _look.lengthSq() - along * along));
   envDay.value = along > 0 ? 1 : smooth(EARTH_R_M - 20000, EARTH_R_M + 60000, off);
-  sunLight.intensity = 1.25 * Math.PI * (0.1 + 0.9 * envDay.value);
+  sunLight.intensity = 1.25 * Math.PI * (0.32 + 0.68 * envDay.value);
   makeSkyMap(now);
   REAL.hot.emissiveIntensity = Math.max(0, (M.hot.opacity - 0.12) * 9);
   if (LOOK.fire && !paused) {
