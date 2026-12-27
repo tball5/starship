@@ -1,6 +1,6 @@
 # Starbase Pad Blueprint
 
-An interactive 3D blueprint of the Starship launch site at Starbase, Texas, with the Pad 2 launch mount and flame trench. It's drawn as a glowing technical drawing over a golden-hour Boca Chica landscape. You can run a full mission, from steam billowing out of the trench at ignition through liftoff, Max-Q, hot staging, Super Heavy's boostback and tower catch, and Starship's climb to a 200 km orbit over a round Earth.
+An interactive 3D blueprint of the Starship launch site at Starbase, Texas, with the Pad 2 launch mount and flame trench. It's drawn as a glowing technical drawing over a golden-hour Boca Chica landscape. You can run a full mission, from steam billowing out of the trench at ignition through liftoff, Max-Q, hot staging, Super Heavy's boostback and tower catch, Starship's climb to a 200 km orbit over a round Earth, one sped-up orbit, re-entry and Starship's own tower catch.
 
 It's a single web page (`index.html`) plus a local copy of [three.js](https://threejs.org) r187. There's no build step and nothing to install.
 
@@ -20,10 +20,11 @@ If the page can't start, it explains why instead of staying blank. It catches th
 
 | Action | Mouse / keyboard | Touch |
 | --- | --- | --- |
-| Look around (or orbit the rocket while following it) | Drag | Drag |
+| Look around (or orbit the rocket, or the globe, while following it) | Drag | Drag |
 | Move forward / back (or zoom while following) | Scroll | Pinch |
 | Fly | W A S D, arrow keys, Q / E down / up, Shift for speed | — |
 | Pause / resume | P | Pause button |
+| Slow down / speed up time (×1, ×5, ×20; ×200 while coasting in orbit) | − / + buttons | − / + buttons |
 | Inspect a part | Click it | Tap it |
 
 The **Camera** panel has preset views, follow ship / follow booster, the stage-separation view, callouts with dimension lines, the vehicle data sheet and the performance monitor.
@@ -49,7 +50,7 @@ The script is split into 11 numbered chapters. There's a table of contents at th
 5. **Landscape**: terrain, dunes, beach, Gulf water shader, the solid flame-trench pit, scrub, road.
 6. **Earth & sky**: sky dome, stars, globe, city lights, atmosphere, flight trails.
 7. **Exhaust**: particle plumes, and the steam clouds that roll out of both ends of the flame trench.
-8. **Flight**: countdown events, scripted ship ascent, simulated booster return, launch controls.
+8. **Flight**: countdown events, scripted ship ascent, simulated booster return, Starship's scripted orbit and return, launch controls.
 9. **Camera**: preset views, follow-orbit, look / move / fly.
 10. **Interface**: callouts, part inspector, telemetry, vehicle data sheet, performance monitor.
 11. **Main loop**: runs one frame, with a frame-rate cap and a calm mode that saves power.
@@ -64,6 +65,7 @@ Edit `SPEC` in chapter 1. The models, callouts, inspector, vehicle data sheet, c
 - `SPEC.ship.height` sets the ship's tank length. The nose and skirt lengths are `NOSE` and `SKIRT` in chapter 3.
 - The launch mount and flame trench sizes are `SPEC.site.mount`, `mountBase` and `trench` (estimated from photos). The trench shape is `bucketY()` in chapter 4; the mount, the trench, the solid pit, the ground lines, the water and the steam all follow it.
 - The catch point (`CATCH_POS`, chapter 8) is computed from the grid-fin dimensions (`FIN_Y`, `FIN_T`) and chopstick dimensions (`CH`, `CARRIAGE_LIFT`, `ARM_Y`, `ARM_H`). If you move the fins or arms, the booster still lands on the arms.
+- The ship catch works the same way: `SHIP_CAR` (chapter 8) puts the arm tops under the catch pins (`PIN_Y`, chapter 3), with the ship `SHIP_GAP` metres above Super Heavy.
 
 ## What changed in this round
 
@@ -110,6 +112,28 @@ The new pad and steam were designed in a separate copy of the page. This round b
 - The jets are a third kind of particle (`pKind` 3) with their own ring of 3,000 droplets and their own soft round material. They fall under gravity, stop at the underside of the mount deck and vanish when they land in the trench.
 - To change them, edit the constants in chapter 4: `DELUGE_ON` and `DELUGE_OFF` (seconds), `DELUGE_JET` (jet speed in m/s) and the `DELUGE` outlet layout.
 
+**Starship's orbit, return and tower catch** (December 2026)
+
+The mission no longer ends in orbit. After orbit insertion the ship flies once around Earth and comes home to the tower:
+
+1. **Orbit, sped up.** Eight seconds after orbit insertion, time jumps to ×200 and the camera pulls back to a whole-globe view. A faint ring shows the orbit, a bright trail fills it in, and a dot marks the ship. The first 40 minutes of the orbit pass in about 11 seconds. Meanwhile the chopsticks set Super Heavy down on the launch mount, let go and climb to the ship-catch height.
+2. **Deorbit.** About halfway round, time slows to ×20, the camera glides back to the ship, and it turns engines-first for a 70-second braking burn.
+3. **Coast** to the edge of the atmosphere at ×200, turning belly-first on the way.
+4. **Re-entry** at ×20, from 120 km. The heat shield glows and a pink-orange plasma stream pours off the ship, brightest at peak heating (about 70 km, 7 km/s). The flaps trim, and the log calls out the radio blackout.
+5. **Belly-flop** at ×5. Once subsonic, the ship falls flat toward the tower, steering with its flaps.
+6. **Flip and landing burn** at ×1. At about 700 m the three sea-level engines light, the forward flaps fold back and the ship swings upright in about five seconds.
+7. **Catch.** The chopsticks close on the ship's catch pins, right above the Super Heavy that launched it, at about T+1:47:00. A mission-complete card sums up the flight, with a replay button.
+
+How it's built:
+- **A script, like the ascent.** The ship's altitude and ground speed against time since the deorbit burn are knots on smooth curves (`RET_A`, `RET_VG` in chapter 8), shaped after the Space Shuttle's entry and Starship's test flights. The remaining distance is the integral of the ground speed, and the deorbit burn starts exactly that far from the tower, so the ship always arrives at the catch point. The timeline's key moments are `TAU` in chapter 1.
+- **Earth doesn't turn in this simulation,** so one orbit brings the ship back over Starbase. In reality Earth turns about 22° per orbit, and a return to the launch site takes more planning. The ship info panel says so.
+- **Attitude** (`retAttitude`): nose 70° up into the airflow while hypersonic, flat once slow, then the flip. The ship rolls during the deorbit prep so its heat shield faces the direction of travel and its catch pins line up with the arms.
+- **New model parts:** the four flaps now swing on hinges (they were merged into the hull before), there are two catch pins, and there's a plasma glow made of two additive shells plus a small particle stream that rides with the ship, so it looks the same at any time warp.
+- **Time warp:** a ×200 step, allowed only while coasting in orbit. Everywhere else time is capped at ×20. The return sets the warp itself at each phase, and you can still change it.
+- **Camera:** a new whole-globe view pivots on Earth's centre, with the orbit's axis as "up". It sits 25° off the orbit plane, so the orbit reads as a ring and the deorbit point is on the near side. The camera swings around the globe on the way in and out, never through it. Drag turns the globe and scroll zooms. Follow ship takes you back.
+
+**Verified** in headless Chromium: the whole return runs from orbit insertion to the catch with no console errors, at the automatic time warps and with jumps to each phase. Close-ups confirm the catch pins rest on the arms with the ship 8 m above the booster. ESLint reports 0 findings.
+
 ## Where it stands, and what's next
 
 The page works, loads its engine from the repo, and the issues found in the review are fixed. These suggestions from the review were **not** part of this round:
@@ -125,6 +149,8 @@ The page works, loads its engine from the repo, and the issues found in the revi
 - **Chapters still reach into each other.** The flight chapter updates interface panels and camera state directly. A few small `ui.*` / `cam.*` functions would make the boundaries clean.
 - **Steam and water on phones.** Steam puffs can be up to 140 px across on phones (260 px on desktop), and the deluge adds up to 3,000 small droplets during the countdown. Check the performance panel on a real phone during liftoff; if frames drop, lower `uCap`, the steam count or the deluge rate in `emitDeluge`.
 - **Steam draw order.** Steam puffs aren't sorted by distance, so overlapping edges can occasionally pop.
+- **The return on phones.** The re-entry plasma adds up to 600 glowing particles and two see-through shells. Check the frame rate on a real phone during re-entry.
+- **Return ideas:** rotate Earth for real and plan the orbit to match, lower the ship onto the booster after the catch so the full stack stands on the pad again, or add a "skip to return" button.
 - **Smaller items.**
   - `INFO` entries are unlabeled arrays (`[eyebrow, title, body, rows]`) and would read better as objects.
   - The two `<style>` blocks should be merged.
@@ -145,7 +171,7 @@ For r187 with esbuild 0.28.2, the SHA-256 of `three.module.min.js` is `07db7ffc6
 
 ## Rolling back
 
-The original upload is commit `dfa829d`, and the version before Pad 2 was added is commit `2dd257e`. To restore just the original page:
+The original upload is commit `dfa829d`, the version before Pad 2 was added is commit `2dd257e`, and the version before Starship's return is commit `c94b426`. To restore just the original page:
 
 ```bash
 git checkout dfa829d -- index.html

@@ -410,13 +410,18 @@ const altOf = p => p.distanceTo(EC) - EARTH_R_M;
    Everything that more than one chapter reads or writes is declared here, before any chapter uses it,
    so no function can touch a variable that hasn't been created yet, whatever order things run in. */
 const GM = 3.986e14, T_SEP = 158, T_SECO = 505, ORBIT_H = 200000;   // gravity, staging / cutoff times (s), orbit (m)
+// Starship's return, in seconds since the deorbit burn starts (τ): prep, burn end, coast, entry interface, peak heating,
+// end of blackout, subsonic, final approach at ×1, flip, catch (the trajectory itself is in chapter 8)
+const TAU = { prep: -150, burnEnd: 70, coast: 85, ei: 1700, peak: 2200, blackoutEnd: 2800, subsonic: 3280, final: 3470, flip: 3480, end: 3496 };
 const T_MECO = T_SEP - 5;   // booster main-engine cutoff; hot staging follows (ship lights at T_SEP − 2)
+// state: 'idle' → 'count' → 'flight' (ascent) → 'orbit' (orbit, deorbit, re-entry, landing) → 'done' (ship caught)
 const F = { state: 'idle', T: -10, alt: 0, vel: 0, vv: 0, vh: 0, down: 0, theta: 0, pitch: 0, staged: false, warp: 1, fired: new Set() };   // flight
-const BST = { pos: new V3(), vel: new V3(), rot: 0, phase: 'stack', burn: false, lb: null, steer: 0, nextSteer: 0 };   // booster after separation
+const BST = { pos: new V3(), vel: new V3(), rot: 0, phase: 'stack', burn: false, lb: null, steer: 0, nextSteer: 0, tc: null, pad: null };   // booster after separation (tc: catch time; pad: set down, then arms raised)
+const SR = { t0: null, fired: new Set(), heat: 0, maxV: 0 };   // Starship's return: deorbit start time, events done, plasma glow, top speed
 const armT = { chop: 0, qd: 0, close: 0 }, armS = { chop: 0, qd: 0, close: 0 };   // pad arms: target and current position
 const stackVel = new V3();
 let paused = false, pauseStatus = null;                     // pause, and the status text to restore after it
-let follow = true, followWho = 'ship';                      // camera follows 'ship' or 'booster'
+let follow = true, followWho = 'ship';                      // camera follows 'ship', 'booster' or 'earth' (whole-globe view)
 let fly = null, orbitGoal = null, wasOrbiting = false, retargetPending = false;   // camera moves in progress
 let explodeTarget = 0, explode = 0;                         // stage-separation view: target and current gap (m)
 let showLabels = false, dimsWanted = true;                  // callouts on; dimension lines allowed
@@ -595,6 +600,28 @@ function flapGeo(root, span, tip, sweep) {
   s.moveTo(0, 0); s.lineTo(span, sweep); s.lineTo(span, sweep + tip); s.lineTo(0, root); s.closePath();
   return new THREE.ExtrudeGeometry(s, { depth: 0.35, bevelEnabled: false }).translate(0, 0, -0.175);
 }
+/* re-entry plasma: two additive shells hugging the windward side, brightest along the edges; uHeat 0–1 */
+const plasmaMat = (k) => new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
+  uniforms: { uHeat: { value: 0 }, uK: { value: k } },
+  vertexShader: `#include <common>
+    #include <logdepthbuf_pars_vertex>
+    varying vec3 vN, vV; varying float vY;
+    void main(){ vec4 mv = modelViewMatrix * vec4(position, 1.0); vN = normalize(normalMatrix * normal); vV = normalize(-mv.xyz); vY = position.y;
+      gl_Position = projectionMatrix * mv;
+      #include <logdepthbuf_vertex>
+    }`,
+  fragmentShader: `#include <logdepthbuf_pars_fragment>
+    uniform float uHeat, uK; varying vec3 vN, vV; varying float vY;
+    void main(){
+      #include <logdepthbuf_fragment>
+      float edge = pow(1.0 - abs(dot(normalize(vN), normalize(vV))), 1.6);
+      float flick = 0.88 + 0.12 * sin(vY * 1.7 + uHeat * 40.0);
+      vec3 col = mix(vec3(1.0, 0.42, 0.18), vec3(1.0, 0.78, 0.95), edge * 0.7 + 0.15);
+      gl_FragColor = vec4(col * (0.25 + edge) * uHeat * uK * flick, 1.0);
+    }`,
+});
+const PIN_Y = NOSE_Y - 1.5, PIN_H = 1;   // catch pins just below the forward flaps: they rest on the chopsticks
 function buildShip() {
   const g = new THREE.Group();
   const engines = new THREE.Group(), nozzles = [];
@@ -630,23 +657,39 @@ function buildShip() {
   tag(shield, 'shield');
   g.add(shield);
 
-  const flaps = new THREE.Group();
+  // flaps hinge along their roots (parallel to the ship's axis), so they can swing during re-entry
+  const flaps = new THREE.Group(), hinges = [];
   [1, -1].forEach(side => {
     const aft = new THREE.Group(); aft.rotation.y = side > 0 ? 0 : Math.PI;
-    aft.add(at(part(flapGeo(10, 4.2, 6.5, 2.5)), R - 0.1, 3.5, 0)); flaps.add(aft);
+    const ah = at(new THREE.Group(), R - 0.1, 3.5, 0); ah.add(part(flapGeo(10, 4.2, 6.5, 2.5)));
+    aft.add(ah); flaps.add(aft); hinges.push({ h: ah, side, fwd: false });
     const fwd = new THREE.Group(); fwd.rotation.y = side > 0 ? 0 : Math.PI;
-    const ff = at(part(flapGeo(7, 3, 4, 2.4)), R * 0.9, NOSE_Y + 0.5, 0); ff.rotation.z = -0.12;
-    fwd.add(ff); flaps.add(fwd);
+    const tilt = at(new THREE.Group(), R * 0.9, NOSE_Y + 0.5, 0); tilt.rotation.z = -0.12;
+    const fh = new THREE.Group(); fh.add(part(flapGeo(7, 3, 4, 2.4))); tilt.add(fh);
+    fwd.add(tilt); flaps.add(fwd); hinges.push({ h: fh, side, fwd: true });
   });
   tag(flaps, 'flaps');
   g.add(flaps);
+  // catch pins on the flap sides
+  [1, -1].forEach(side => g.add(at(part(new THREE.BoxGeometry(1.1, PIN_H, 1.3), { fill: M.fillS }), side * (R + 0.45), PIN_Y, 0)));
+  // re-entry plasma on the windward (+z) side: a tight bright layer and a wider shock glow
+  const plasma = new THREE.Group(), pMats = [plasmaMat(1.0), plasmaMat(0.45)];
+  [[0.5, pMats[0]], [2.6, pMats[1]]].forEach(([d, m]) => {
+    const body = new THREE.CylinderGeometry(R + d, R + d, NOSE_Y - 1, 32, 1, true, -Math.PI * 0.6, Math.PI * 1.2);
+    plasma.add(at(new THREE.Mesh(body, m), 0, (NOSE_Y - 1) / 2 + 1, 0));
+    const nose = new THREE.LatheGeometry(noseProfile(1 + d / R), 32, -Math.PI * 0.6, Math.PI * 1.2);
+    plasma.add(at(new THREE.Mesh(nose, m), 0, NOSE_Y, 0));
+  });
+  plasma.visible = false;
+  g.add(plasma);
 
   g.add(dome(R - 0.35, 2.2, 4.5, -1));
   g.add(dome(R - 0.35, 2.2, 15, 1));
   g.add(dome(R - 0.35, 2.2, 27, 1));
   g.add(dome(1.6, 1.4, NOSE_Y - 3, -1)); // header tank
   tag(g, 'ship');
-  g.userData = { nozzles };
+  plasma.traverse(o => { o.userData.key = undefined; });   // the glow is not a part to inspect
+  g.userData = { nozzles, sl: nozzles.slice(0, rsl), hinges, plasma, pMats };
   return g;
 }
 
@@ -858,7 +901,7 @@ const tower = buildTower(); scene.add(tower);
 const farm = buildFarm(); scene.add(farm);
 const dims = buildDims(); scene.add(dims);
 
-const stack = new THREE.Group(); stack.position.y = PAD_TOP; scene.add(stack);
+const stack = new THREE.Group(); stack.position.y = PAD_TOP; stack.rotation.order = 'ZYX'; scene.add(stack);   // ZYX: pitch about z after a roll about the ship's axis
 const booster = buildBooster(); stack.add(booster);
 const ship = buildShip(); ship.position.y = BH; stack.add(ship);
 
@@ -894,7 +937,8 @@ function bake(root, keep = []) {
 }
 bake(groundLines); bake(olm); bake(trench); bake(farm); bake(dims); bake(booster, booster.userData.fins);            // everything but the 4 grid-fin hinges merges into the booster
 booster.userData.fins.forEach(h => bake(h));     // each fin becomes a few draw calls and still swings on its hinge
-bake(ship);                                      // flaps merge too (they don't move yet; un-merge them for re-entry)
+bake(ship, [...ship.userData.hinges.map(f => f.h), ship.userData.plasma]);   // flaps swing on re-entry, the plasma glow fades in and out
+ship.userData.hinges.forEach(f => bake(f.h));
 bake(tower, [arms.carriage, arms.qd]); bake(arms.carriage, [arms.left, arms.right]);
 bake(arms.left); bake(arms.right); bake(arms.qd);
 pickables.length = 0;
@@ -1421,9 +1465,23 @@ function makeTrail(color) {
     clear() { n = 0; g.setDrawRange(0, 0); },
   };
 }
-const shipTrail = makeTrail(0xb4bec8), boosterTrail = makeTrail(0x7cc8ff);
+const shipTrail = makeTrail(0xb4bec8), boosterTrail = makeTrail(0x7cc8ff), orbitTrail = makeTrail(0xffd59a);   // climb, booster, orbit + return
+// the ship as a glowing dot when the camera is too far away to see it (the whole-globe view)
+const shipDotMat = new THREE.PointsMaterial({ color: 0xfff1c9, size: 9, sizeAttenuation: false, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending });
+const shipDot = new THREE.Points(new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute([0, 0, 0], 3)), shipDotMat);
+shipDot.frustumCulled = false; shipDot.renderOrder = 2;
+earthScene.add(shipDot);
+// the whole orbit as a faint ring, so the globe view shows the loop the ship is completing
+const orbitRingMat = new THREE.LineBasicMaterial({ color: 0xffd59a, transparent: true, opacity: 0, depthWrite: false });
+{
+  const ring = [], rr = (EARTH_R_M + ORBIT_H) / 1000;
+  for (let i = 0; i <= 256; i++) { const a = i / 256 * Math.PI * 2; ring.push(rr * Math.sin(a), rr * Math.cos(a) - RE, 0); }
+  const line = new THREE.Line(new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(ring, 3)), orbitRingMat);
+  line.frustumCulled = false; line.renderOrder = 1; earthScene.add(line);
+}
 
 /* sky, stars, fog and globe all keyed to camera height */
+const _dotP = new V3();
 const HIGH_HAZE = C(0x8eaacc);
 function updateSkyAndEarth(hgt) {
   const kSpace = smooth(12000, 75000, hgt), gOp = smooth(4000, 20000, hgt);   // globe fades in from 4 km up
@@ -1441,6 +1499,11 @@ function updateSkyAndEarth(hgt) {
   // the stack's path fades away over a few seconds after stage separation
   const afterSep = F.staged ? smooth(T_SEP, T_SEP + 4, F.T) : 0;
   shipTrail.mat.opacity = 0.7 * smooth(1500, 6000, hgt) * (1 - afterSep); boosterTrail.mat.opacity = 0.6 * smooth(1500, 6000, hgt);
+  orbitTrail.mat.opacity = 0.9 * smooth(1500, 6000, hgt);
+  orbitRingMat.opacity = F.state === 'orbit' ? 0.4 * smooth(1.5e6, 6e6, hgt) : 0;
+  const shipFar = camera.position.distanceTo(_dotP.set(0, BH + SH / 2, 0).applyMatrix4(stack.matrixWorld));
+  shipDot.position.copy(_dotP).multiplyScalar(0.001);
+  shipDotMat.opacity = F.state === 'idle' ? 0 : smooth(40000, 300000, shipFar);
 }
 
 
@@ -1568,6 +1631,52 @@ function emitDeluge(dt, amount) {
     pSize[i] = 0.55 + Math.random() * 0.35; pKind[i] = 3; pKindF[i] = 3;
   }
 }
+/* re-entry plasma wake: a small particle system that rides with the ship (in its own frame), so the glowing
+   stream along and behind the heat shield looks the same at any time warp */
+const PLN = 600, plPos = new Float32Array(PLN * 3), plVel = new Float32Array(PLN * 3), plCol = new Float32Array(PLN * 3);
+const plSize = new Float32Array(PLN), plLife = new Float32Array(PLN), plMax = new Float32Array(PLN);
+let plHead = 0, plAwake = false;
+const plGeo = new THREE.BufferGeometry();
+plGeo.setAttribute('position', new THREE.BufferAttribute(plPos, 3));
+plGeo.setAttribute('aCol', new THREE.BufferAttribute(plCol, 3));
+plGeo.setAttribute('aSize', new THREE.BufferAttribute(plSize, 1));
+plGeo.setAttribute('aKind', new THREE.BufferAttribute(new Float32Array(PLN), 1));
+const plasmaPts = new THREE.Points(plGeo, pMat); plasmaPts.frustumCulled = false; plasmaPts.visible = false;
+ship.add(plasmaPts);
+const _wind = new V3(), _sq = new THREE.Quaternion();
+function updatePlasma(dt, heat) {
+  const glow = ship.userData.pMats;
+  glow[0].uniforms.uHeat.value = glow[1].uniforms.uHeat.value = heat;
+  ship.userData.plasma.visible = heat > 0.01;
+  if (dt === 0 || (!plAwake && heat <= 0.01)) return;
+  // the oncoming air, in the ship's frame
+  _wind.copy(stackVel).negate().normalize().applyQuaternion(_sq.copy(stack.quaternion).invert());
+  const n = Math.round(900 * dt * heat);
+  for (let j = 0; j < n; j++) {               // spawn on the windward side, overwriting the oldest
+    const i = plHead, k = i * 3; plHead = (plHead + 1) % PLN;
+    const phi = (Math.random() - 0.5) * 2.4, y = 1 + Math.random() * (NOSE_Y + NOSE * 0.7 - 1);
+    const r = (y > NOSE_Y ? noseR(y - NOSE_Y) : R) + 0.4;
+    plPos[k] = Math.sin(phi) * r; plPos[k + 1] = y; plPos[k + 2] = Math.cos(phi) * r;
+    const sp = 35 + Math.random() * 55;
+    plVel[k] = _wind.x * sp + Math.sin(phi) * 6; plVel[k + 1] = _wind.y * sp; plVel[k + 2] = _wind.z * sp + Math.cos(phi) * 6;
+    plMax[i] = plLife[i] = 0.35 + Math.random() * 0.5; plSize[i] = 2.5 + Math.random() * 2.5;
+  }
+  let alive = 0;
+  for (let i = 0; i < PLN; i++) {
+    if (plLife[i] <= 0) { plSize[i] = 0; continue; }
+    const k = i * 3;
+    alive++;
+    plLife[i] -= dt;
+    plPos[k] += plVel[k] * dt; plPos[k + 1] += plVel[k + 1] * dt; plPos[k + 2] += plVel[k + 2] * dt;
+    plSize[i] += dt * 12;
+    const t = Math.max(0, plLife[i] / plMax[i]), f = Math.pow(t, 0.8) * (0.4 + 0.6 * heat);
+    plCol[k] = f; plCol[k + 1] = (0.35 + 0.4 * t) * f; plCol[k + 2] = (0.3 + 0.55 * t * t) * f;   // pink-white at the shield, orange as it trails off
+  }
+  plAwake = alive > 0;
+  plasmaPts.visible = plAwake;
+  plGeo.attributes.position.needsUpdate = plGeo.attributes.aCol.needsUpdate = plGeo.attributes.aSize.needsUpdate = true;
+}
+
 const _c = new THREE.Color();
 function updateParticles(dt) {
   if (dt === 0) return;                       // paused: nothing moves, nothing to upload
@@ -1660,6 +1769,13 @@ function updateEngines(dt) {
     emit(booster, late ? ud.center : ud.inner, Math.round((late ? 90 : 160) * dt), 80, 2.6, _carryB.copy(BST.vel).multiplyScalar(k), altOf(BST.pos));
   }
   if (F.state === 'flight' && F.T >= T_SEP - 2) emit(ship, ship.userData.nozzles, Math.round(260 * dt), 90, 2.4, _carryS.copy(stackVel).multiplyScalar(k), F.alt);
+  if (F.state === 'orbit' && SR.t0 !== null) {                                                // Starship's deorbit and landing burns
+    const tau = F.T - SR.t0, carry = _carryS.copy(stackVel).multiplyScalar(k);
+    if (tau >= 0 && tau < TAU.burnEnd) emit(ship, ship.userData.nozzles, Math.round(260 * dt), 90, 2.4, carry, F.alt);
+    if (tau >= TAU.flip - 0.5) emit(ship, ship.userData.sl, Math.round(240 * dt), 85, 2.4, carry, F.alt);
+  }
+  SR.heat = F.state === 'orbit' ? retHeat(F.alt, F.vel) : 0;
+  updatePlasma(dt, SR.heat);
   const deluge = (F.state === 'count' && F.T > DELUGE_ON) || (F.state === 'flight' && F.T < DELUGE_OFF);
   if (deluge) emitDeluge(dt, F.state === 'count' ? smooth(DELUGE_ON, DELUGE_ON + 0.8, F.T) : 1 - smooth(DELUGE_OFF - 2, DELUGE_OFF, F.T));
   if (dt > 0) M.hot.opacity = (F.T > T_SEP - 2.5 && F.T < T_SEP + 2) ? 0.5 + Math.random() * 0.3 : 0.12;   // hot-stage ring glow (steady while paused)
@@ -1680,10 +1796,10 @@ const ORBIT_MIN = 2 * Math.PI * (EARTH_R_M + ORBIT_H) / V_ORB / 60;
    Vertical and horizontal speed are given as knots (time s, m/s) joined by monotone curves; altitude is
    their integral, scaled so the ship arrives at exactly ORBIT_H. The ship flies this script; the booster
    after separation is simulated (gravity, drag, burns). */
-function pchip(xs, ys) {   // smooth curve through the knots that never overshoots them
+function pchip(xs, ys, m0, mN) {   // smooth curve through the knots that never overshoots them; m0 / mN: optional end slopes
   const n = xs.length, d = [], m = new Array(n);
   for (let i = 0; i < n - 1; i++) d.push((ys[i + 1] - ys[i]) / (xs[i + 1] - xs[i]));
-  m[0] = d[0]; m[n - 1] = d[n - 2];
+  m[0] = m0 ?? d[0]; m[n - 1] = mN ?? d[n - 2];
   for (let i = 1; i < n - 1; i++) m[i] = d[i - 1] * d[i] <= 0 ? 0 : 3 * (xs[i + 1] - xs[i - 1]) / ((2 * xs[i + 1] - xs[i] - xs[i - 1]) / d[i - 1] + (xs[i + 1] + xs[i] - 2 * xs[i - 1]) / d[i]);
   return t => {
     if (t <= xs[0]) return ys[0];
@@ -1693,7 +1809,7 @@ function pchip(xs, ys) {   // smooth curve through the knots that never overshoo
     return (2 * u3 - 3 * u2 + 1) * ys[i] + (u3 - 2 * u2 + u) * h * m[i] + (-2 * u3 + 3 * u2) * ys[i + 1] + (u3 - u2) * h * m[i + 1];
   };
 }
-const knots = k => pchip(k.map(q => q[0]), k.map(q => q[1]));
+const knots = (k, m0, mN) => pchip(k.map(q => q[0]), k.map(q => q[1]), m0, mN);
 const VV_KNOTS = [[0, 0], [8, 36], [30, 175], [60, 390], [100, 560], [T_SEP, 610], [250, 580], [380, 320], [T_SECO, 0]];
 const VH_KNOTS = [[0, 0], [25, 0], [60, 150], [100, 520], [T_SEP, 1380], [250, 3050], [380, 5600], [T_SECO, V_ORB]];
 const vvRaw = knots(VV_KNOTS), ascentVh = knots(VH_KNOTS);   // nothing horizontal for 25 s: straight up off the pad
@@ -1708,6 +1824,48 @@ const ascentAlt = t => {   // blend between table entries so the climb is smooth
 // booster base height when the underside of its grid fins rests on top of the raised, closed chopsticks
 const CATCH_POS = new V3(0, (CH + CARRIAGE_LIFT + ARM_Y + ARM_H / 2) - (FIN_Y - FIN_T / 2), 0);
 const Y_LB = 3000;   // landing-burn start altitude
+
+/* ---- Starship's return: one orbit, deorbit, re-entry, belly-flop, flip and tower catch ----
+   Earth does not turn in this simulation, so after one orbit the ship is back over Starbase. (In reality
+   Earth turns about 22° per orbit, and a return to the launch site takes more planning.) Like the ascent,
+   the return is a script: the altitude of the ship's centre and its ground speed against time since the
+   deorbit burn (τ), shaped after the Space Shuttle's entry and Starship's test flights. The remaining
+   distance to the tower is the integral of the ground speed, so the ship always arrives at the catch point. */
+const SHIP_GAP = 8;                                          // the ship is caught with its engines 8 m above Super Heavy's top
+const SHIP_CATCH_A = PAD_TOP + BH + SHIP_GAP + SH / 2;       // height of the ship's centre when caught
+const SHIP_CAR = PAD_TOP + BH + SHIP_GAP + PIN_Y - PIN_H / 2 - ARM_Y - ARM_H / 2;   // carriage height: arm tops under the catch pins
+const VG_ORB = V_ORB * EARTH_R_M / (EARTH_R_M + ORBIT_H);   // ground speed in orbit
+const RET_A = knots([[0, ORBIT_H], [TAU.burnEnd, ORBIT_H - 1500], [700, 182000], [1200, 156000], [TAU.ei, 120000], [1900, 95000],
+  [2150, 74000], [2450, 64000], [2750, 52000], [3000, 40000], [3150, 30000], [TAU.subsonic, 18000], [3400, 8000],
+  [TAU.flip, 826], [3487, 330], [TAU.end, SHIP_CATCH_A]], 0, 0);
+const RET_VG = knots([[0, VG_ORB], [TAU.burnEnd, VG_ORB - 110], [TAU.ei, VG_ORB - 60], [1950, 7400], [2150, 7000], [2450, 5600],
+  [2750, 3600], [3000, 1700], [3150, 700], [TAU.subsonic, 250], [3400, 60], [TAU.flip, 6], [3488, 1.2], [TAU.end, 0]], 0, 0);
+const RET_DT = 0.05, RET_N = Math.round(TAU.end / RET_DT), RET_CUM = new Float64Array(RET_N + 2);
+for (let i = 0; i <= RET_N; i++) { const t = i * RET_DT; RET_CUM[i + 1] = RET_CUM[i] + (RET_VG(t) + RET_VG(t + RET_DT)) / 2 * RET_DT; }
+const RET_S0 = RET_CUM[RET_N];                                 // ground distance from the deorbit burn to the tower (≈20,200 km)
+const retS = t => { const f = Math.max(0, t) / RET_DT, i = Math.min(RET_N - 1, Math.floor(f)); return Math.max(0, RET_S0 - (RET_CUM[i] + (RET_CUM[i + 1] - RET_CUM[i]) * Math.min(1, f - i))); };
+const retVv = t => (RET_A(t + 0.05) - RET_A(t - 0.05)) / 0.1;
+const THETA_DO = 2 * Math.PI - RET_S0 / EARTH_R_M;           // where the deorbit burn starts: about halfway round from the pad
+const RAD = Math.PI / 180;
+/* Attitude: a = nose angle from the local vertical, positive toward the direction of travel (east); roll turns the
+   heat shield (+z on the model) from facing south on the way up to facing the direction of travel for re-entry. */
+function retAttitude(tau, vh, vv) {
+  const gam = Math.atan2(vv, Math.max(vh, 1e-3));                                  // flight-path angle (negative going down)
+  const aoa = (70 + 20 * (1 - smooth(400, 2500, vh))) * RAD;                         // 70° nose-up when hypersonic, 90° (flat) when slow
+  // belly into the wind while fast; once slow, the ship falls flat (belly-down, nose slightly up) whatever its path
+  const entry = Math.PI / 2 - (gam + aoa) * (1 - smooth(1400, 350, vh)) - 0.08 * smooth(1400, 350, vh);
+  let a;
+  if (tau < 0) a = Math.PI / 2 - Math.PI * smooth(TAU.prep + 20, -20, tau);           // turn engines-first for the burn
+  else if (tau < TAU.burnEnd + 10) a = -Math.PI / 2;
+  else if (tau < TAU.flip) a = -Math.PI / 2 + (entry + Math.PI / 2) * smooth(TAU.burnEnd + 10, 420, tau);
+  else {   // flip: the nose swings up and the engines swing down in about 5 s, with a small overshoot
+    const f = (tau - TAU.flip) / 5;
+    a = entry * (1 - smooth(0, 1, f)) - 0.12 * Math.sin(Math.PI * Math.min(1, Math.max(0, (f - 0.7) / 1.1)));
+  }
+  return { a, roll: Math.PI / 2 * smooth(TAU.prep + 20, -20, tau) };
+}
+/* plasma glow: dense air and high speed (fades in below ~110 km, out as the ship slows through 2–5 km/s) */
+function retHeat(alt, v) { return smooth(112000, 82000, alt) * smooth(2000, 5200, v); }
 const fmtT = t => {
   const s = Math.abs(Math.round(t));
   const p = n => String(n).padStart(2, '0');
@@ -1737,7 +1895,15 @@ const EVENTS = [
   [T_MECO, () => { log(`MECO · ${SPEC.booster.engines - SPEC.booster.rings[0]} engines off, center ${SPEC.booster.rings[0]} running`); setPhase('MECO'); }],
   [T_SEP - 2, () => { log('Hot staging · ship ignition'); setPhase('Hot staging'); }],
   [T_SEP, () => { stageSep(); log('Stage separation · Follow booster to watch the catch'); ui.stage.innerHTML = '2<small>ship</small>'; setPhase('Ascent', 'stage 2'); }],
-  [T_SECO, () => { log('SECO · orbit insertion'); setPhase('Orbit', `${ORBIT_H / 1000} km`); setStatus('In orbit', 'go'); F.state = 'done'; showMissionCard(); }],
+  [T_SECO, () => {
+    log('SECO · orbit insertion'); setPhase('Orbit', `${ORBIT_H / 1000} km`); setStatus('In orbit', 'go');
+    F.state = 'orbit'; SR.t0 = F.T + (THETA_DO - F.theta) / (V_ORB / (EARTH_R_M + ORBIT_H));   // when the ship reaches the deorbit point
+    showMissionCard();
+  }],
+  [T_SECO + 8, () => {
+    setWarp(200); log('Orbit coast · time ×200'); setPhase('Orbit', 'coast');
+    if (follow && followWho === 'ship') setFollow(true, 'earth');   // pull back to see the whole orbit
+  }],
 ];
 function runEvents() {
   for (let i = 0; i < EVENTS.length; i++) {
@@ -1751,20 +1917,74 @@ function stageSep() {
   BST.rot = F.theta + F.pitch; BST.phase = 'coast'; BST.burn = false; BST.lb = null;
   followBstBtn.disabled = false;
 }
+const _axis = new V3();
 function physics(h) {
   const t = F.T;
   if (t < T_SECO) {
     F.alt = ascentAlt(t); F.vv = ascentVv(t); F.vh = ascentVh(t);
-  } else { F.alt = ORBIT_H; F.vv = 0; F.vh = V_ORB; }
-  F.theta += F.vh / (EARTH_R_M + F.alt) * h;          // angle travelled around Earth's centre
+    F.theta += F.vh / (EARTH_R_M + F.alt) * h;          // angle travelled around Earth's centre
+    F.pitch = Math.atan2(F.vh, Math.max(F.vv, 1e-6));   // nose follows the flight path
+    const r = EARTH_R_M + PAD_TOP + F.alt;              // the stack's base
+    stack.position.set(r * Math.sin(F.theta), r * Math.cos(F.theta) - EARTH_R_M, 0);
+    stack.rotation.set(0, 0, -(F.theta + F.pitch));
+  } else {
+    /* orbit and return: F.alt is the height of the ship's centre, which the stack is placed around */
+    const tau = SR.t0 === null ? -Infinity : t - SR.t0;   // the deorbit time is set by the orbit-insertion event
+    let roll = 0;
+    if (tau < 0) {                                        // circular orbit
+      F.alt = ORBIT_H; F.vv = 0; F.vh = V_ORB;
+      F.theta += V_ORB / (EARTH_R_M + ORBIT_H) * h;
+      F.pitch = Math.PI / 2;
+      if (tau > TAU.prep) ({ a: F.pitch, roll } = retAttitude(tau, F.vh, F.vv));
+    } else if (tau < TAU.end) {                           // deorbit, re-entry, belly-flop, landing burn
+      F.alt = RET_A(tau); F.vv = retVv(tau);
+      F.vh = RET_VG(tau) * (EARTH_R_M + F.alt) / EARTH_R_M;
+      F.theta = 2 * Math.PI - retS(tau) / EARTH_R_M;
+      ({ a: F.pitch, roll } = retAttitude(tau, F.vh, F.vv));
+    } else {                                              // caught
+      F.alt = SHIP_CATCH_A; F.vv = 0; F.vh = 0; F.theta = 2 * Math.PI; F.pitch = 0; roll = Math.PI / 2;
+    }
+    const r = EARTH_R_M + F.alt, ang = F.theta + F.pitch;
+    _axis.set(Math.sin(ang), Math.cos(ang), 0).multiplyScalar(BH + SH / 2);   // stack base → ship centre
+    stack.position.set(r * Math.sin(F.theta), r * Math.cos(F.theta) - EARTH_R_M, 0).sub(_axis);
+    stack.rotation.set(0, roll, -ang);                    // order ZYX: roll about the ship's axis, then pitch
+    SR.maxV = Math.max(SR.maxV, Math.hypot(F.vh, F.vv));
+  }
   F.down = F.theta * EARTH_R_M;
   F.vel = Math.hypot(F.vh, F.vv);
-  F.pitch = Math.atan2(F.vh, Math.max(F.vv, 1e-6));   // nose follows the flight path
-  const r = EARTH_R_M + PAD_TOP + F.alt, sn = Math.sin(F.theta), cs = Math.cos(F.theta);
-  stack.position.set(r * sn, r * cs - EARTH_R_M, 0);
-  stack.rotation.z = -(F.theta + F.pitch);
+  const sn = Math.sin(F.theta), cs = Math.cos(F.theta);
   stackVel.set(F.vh * cs + F.vv * sn, -F.vh * sn + F.vv * cs, 0);
   if (F.staged) boosterPhysics(h);
+  if (F.state === 'orbit') runReturn();
+}
+
+/* return timeline: log lines, phase labels, automatic time warp and camera moves, keyed to τ */
+const RET_EVENTS = [
+  [TAU.prep, () => { setWarp(20); log('Deorbit prep · ship turns engines-first'); setPhase('Deorbit prep');
+    if (follow && followWho === 'earth') setFollow(true, 'ship');
+    if (!infoPanel.hidden && infoEls.t.textContent === 'Orbit achieved') showInfo(null); }],   // the orbit card has done its job
+  [0, () => { log(`Deorbit burn · ${SPEC.ship.rsl + SPEC.ship.rvac} Raptors`); setPhase('Deorbit burn'); setStatus('Returning to Starbase', 'go'); }],
+  [TAU.burnEnd, () => log(`Burn complete · entry interface in ${Math.round((TAU.ei - TAU.burnEnd) / 60)} min`)],
+  [TAU.coast, () => { setWarp(200); setPhase('Coast', 'to entry'); }],
+  [TAU.ei - 60, () => { setWarp(20); log('Turning belly-first for re-entry'); }],
+  [TAU.ei, () => { log('Entry interface · 120 km'); setPhase('Re-entry'); }],
+  [TAU.peak, () => log('Peak heating · plasma blackout')],
+  [TAU.blackoutEnd, () => log('Blackout over · signal acquired')],
+  [TAU.subsonic, () => { setWarp(5); log('Subsonic · belly-flop toward the tower'); setPhase('Belly flop'); }],
+  [TAU.final, () => setWarp(1)],
+  [TAU.flip, () => { log('Flip · landing burn'); setPhase('Landing burn'); }],
+  [TAU.end, () => {
+    F.state = 'done'; armT.close = 1; setWarp(1, true);
+    log('Tower catch confirmed · Starship caught'); setPhase('Caught', 'mission complete'); setStatus('Mission complete', 'go');
+    showMissionCard();
+  }],
+];
+function runReturn() {
+  const tau = F.T - SR.t0;
+  for (let i = 0; i < RET_EVENTS.length; i++) {
+    if (!SR.fired.has(i) && tau >= RET_EVENTS[i][0]) { SR.fired.add(i); RET_EVENTS[i][1](); }
+  }
+  if (tau > TAU.end - 4) armT.close = 1;   // the arms close on the catch pins in the last seconds
 }
 
 /* ---- Super Heavy return ---- */
@@ -1792,15 +2012,29 @@ function hermite(L, s, outP, outV) {   // smooth path from the burn-start state 
   outP.copy(L.p0).multiplyScalar(2 * s3 - 3 * s2 + 1).addScaledVector(L.v0, (s3 - 2 * s2 + s) * L.D).addScaledVector(L.p1, -2 * s3 + 3 * s2);
   outV.copy(L.p0).multiplyScalar((6 * s2 - 6 * s) / L.D).addScaledVector(L.v0, 3 * s2 - 4 * s + 1).addScaledVector(L.p1, (-6 * s2 + 6 * s) / L.D);
 }
+/* after the catch, the chopsticks lower Super Heavy onto the launch mount, let go, and climb to the ship-catch height */
+const BOOSTER_DROP = CATCH_POS.y - PAD_TOP;
+const padPlan = () => BST.tc === null ? null : { down0: BST.tc + 180, down1: BST.tc + 420, up0: BST.tc + 540, up1: BST.tc + 840 };
+function carriageOffset() {   // metres the carriage has moved from its launch height
+  const P = padPlan();
+  if (!P) return 0;
+  return -BOOSTER_DROP * smooth(P.down0, P.down1, F.T) + (SHIP_CAR - (CH + CARRIAGE_LIFT - BOOSTER_DROP)) * smooth(P.up0, P.up1, F.T);
+}
 function boosterPhysics(h) {
-  if (BST.phase === 'caught') return;
+  if (BST.phase === 'caught') {
+    const P = padPlan();
+    BST.pos.y = CATCH_POS.y - BOOSTER_DROP * smooth(P.down0, P.down1, F.T);
+    if (F.T >= P.down1 && !BST.pad) { BST.pad = 'down'; armT.close = 0; log('Super Heavy set down on the launch mount'); }
+    if (F.T >= P.up1 && BST.pad === 'down') { BST.pad = 'ready'; log('Chopsticks raised for the ship catch'); }
+    return;
+  }
   if (BST.phase === 'landing') {
     const L = BST.lb, s = Math.min(1, (F.T - L.t0) / L.D);
     hermite(L, s, BST.pos, BST.vel);
     BST.rot += (0 - BST.rot) * Math.min(1, h * 1.5);
     if (s > 0.75) armT.close = 1;
     if (s >= 1) {
-      BST.phase = 'caught'; BST.burn = false; BST.pos.copy(CATCH_POS); BST.vel.set(0, 0, 0); BST.rot = 0;
+      BST.phase = 'caught'; BST.burn = false; BST.pos.copy(CATCH_POS); BST.vel.set(0, 0, 0); BST.rot = 0; BST.tc = F.T;
       log('Tower catch confirmed · Super Heavy caught');
     }
     return;
@@ -1826,15 +2060,25 @@ function boosterPhysics(h) {
   }
 }
 
-/* ---- mission summary shown in the inspector panel at orbit insertion ---- */
+/* ---- mission summary shown in the inspector panel at orbit insertion, and again when the ship is caught ---- */
+const fmtDur = t => { const m = Math.round(t / 60); return m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m} min`; };
 function showMissionCard() {
-  const caught = BST.phase === 'caught';
+  const caught = BST.phase === 'caught', home = F.state === 'done';
   infoEls.eb.textContent = 'Mission summary';
-  infoEls.t.textContent = 'Orbit achieved';
+  infoEls.t.textContent = home ? 'Mission complete' : 'Orbit achieved';
   infoEls.b.className = '';
-  infoEls.b.textContent = `Starship is circling Earth ${ORBIT_H / 1000} km up. ` + (caught ? 'Super Heavy was caught by the chopsticks back at the pad.' : 'Super Heavy is still on its way home.');
-  const rows = [['Orbit altitude', `${ORBIT_H / 1000} km`], ['Orbital speed', `${Math.round(V_ORB).toLocaleString('en-US')} m/s`],
-    ['One orbit', `${Math.round(ORBIT_MIN)} min`], ['Liftoff to orbit', `${Math.floor(T_SECO / 60)} min ${T_SECO % 60} s`], ['Booster', caught ? 'Caught' : 'Returning']];
+  let rows;
+  if (home) {
+    infoEls.b.textContent = 'Both stages are home. Starship flew once around Earth, re-entered belly-first and was caught by the chopsticks, ' +
+      'right above the Super Heavy that launched it.';
+    rows = [['Mission time', fmtDur(F.T)], ['Orbits', '1'], ['Top speed', `${Math.round(SR.maxV).toLocaleString('en-US')} m/s`],
+      ['Distance flown', `${Math.round(F.down / 1000).toLocaleString('en-US')} km`], ['Booster', 'Caught · back on the mount'], ['Ship', 'Caught']];
+  } else {
+    infoEls.b.textContent = `Starship is circling Earth ${ORBIT_H / 1000} km up. ` + (caught ? 'Super Heavy was caught by the chopsticks back at the pad. ' : 'Super Heavy is still on its way home. ') +
+      'Time speeds up for the orbit, then the ship deorbits, re-enters and flies back to the tower.';
+    rows = [['Orbit altitude', `${ORBIT_H / 1000} km`], ['Orbital speed', `${Math.round(V_ORB).toLocaleString('en-US')} m/s`],
+      ['One orbit', `${Math.round(ORBIT_MIN)} min`], ['Liftoff to orbit', `${Math.floor(T_SECO / 60)} min ${T_SECO % 60} s`], ['Booster', caught ? 'Caught' : 'Returning']];
+  }
   infoEls.l.innerHTML = rows.map(([a, b]) => `<li><span>${a}</span><span>${b}</span></li>`).join('');
   const li = document.createElement('li'), btn = document.createElement('button');
   btn.textContent = 'Replay launch'; btn.className = 'replay';
@@ -1855,19 +2099,23 @@ function resetPad() {
   ui.pause.disabled = true;
   Object.assign(F, { state: 'idle', T: -10, alt: 0, vel: 0, vv: 0, vh: 0, down: 0, theta: 0, pitch: 0, staged: false, warp: 1 });
   F.fired.clear();
-  Object.assign(BST, { burn: false, phase: 'stack', lb: null, rot: 0, steer: 0, nextSteer: 0 });
+  Object.assign(BST, { burn: false, phase: 'stack', lb: null, rot: 0, steer: 0, nextSteer: 0, tc: null, pad: null });
+  Object.assign(SR, { t0: null, heat: 0, maxV: 0 }); SR.fired.clear();
+  ship.userData.hinges.forEach(f => { f.h.rotation.y = 0; });
+  ship.userData.plasma.visible = false; plLife.fill(0);
   followBstBtn.disabled = true;
   stack.add(booster); booster.position.set(0, 0, 0); booster.rotation.set(0, 0, 0);
   stack.position.set(0, PAD_TOP, 0); stack.rotation.set(0, 0, 0);
   armT.chop = 0; armT.qd = 0; armT.close = 0;
   pLife.fill(0); pBusyUntil = pClock;
-  shipTrail.clear(); boosterTrail.clear();
+  shipTrail.clear(); boosterTrail.clear(); orbitTrail.clear();
   setWarp(1, true);
   ui.stage.innerHTML = '1<small>booster</small>';
   setPhase('Pad'); setStatus('Vehicle safed · on pad');
   setGoButton('start'); setPadControlsEnabled(true);
   setDimsVisible(!explodeTarget);
   ui.log.innerHTML = '';
+  if (infoEls.eb.textContent === 'Mission summary') showInfo(null);   // the summary describes the flight that was just reset
   setFollow(true, 'ship');
   setView('overview');
 }
@@ -1900,27 +2148,41 @@ ui.pause.addEventListener('click', () => setPaused(!paused));
 addEventListener('keydown', e => {
   if (e.key.toLowerCase() === 'p' && !ui.pause.disabled && !e.ctrlKey && !e.metaKey) setPaused(!paused);
 });
-const WARPS = [1, 5, 20];
+const WARPS = [1, 5, 20, 200];
+// ×200 is for coasting in orbit; with the stages near the ground or in the air, time runs at most ×20
+const coasting = () => {
+  if (F.state !== 'orbit' || BST.phase !== 'caught') return false;
+  const tau = F.T - SR.t0;
+  return tau < TAU.prep || (tau > TAU.burnEnd && tau < TAU.ei - 60);
+};
+const warpCap = () => (coasting() ? 200 : 20);
 function setWarp(w, lock = false) {
   F.warp = w;
   ui.warpLbl.textContent = `×${w}`;
   ui.slow.disabled = lock || w === WARPS[0];
-  ui.fast.disabled = lock || w === WARPS[WARPS.length - 1];
+  ui.fast.disabled = lock || w >= warpCap();
 }
 ui.slow.addEventListener('click', () => setWarp(WARPS[Math.max(0, WARPS.indexOf(F.warp) - 1)]));
-ui.fast.addEventListener('click', () => setWarp(WARPS[Math.min(WARPS.length - 1, WARPS.indexOf(F.warp) + 1)]));
+ui.fast.addEventListener('click', () => setWarp(Math.min(warpCap(), WARPS[Math.min(WARPS.length - 1, WARPS.indexOf(F.warp) + 1)])));
 
 /* advance the countdown / flight by one frame of simulation time */
+const _trailPt = new V3();
 function stepFlight(dt) {
   if (F.state === 'count') {
     F.T += dt; runEvents();
     if (F.T >= 0) { F.state = 'flight'; setGoButton('reset'); }
-  } else if (F.state === 'flight' || F.state === 'done') {
+  } else if (F.state === 'flight' || F.state === 'orbit') {
     const sdt = dt * F.warp, n = Math.ceil(sdt / 0.05);
-    for (let i = 0; i < n; i++) { F.T += sdt / n; physics(sdt / n); runEvents(); }
+    for (let i = 0; i < n && F.state !== 'done'; i++) { F.T += sdt / n; physics(sdt / n); runEvents(); }
     if (F.staged) { booster.position.copy(BST.pos); booster.rotation.set(0, 0, -BST.rot); }
     if (!F.staged) shipTrail.push(stack.position);   // the grey trail only covers the climb to separation
     if (F.staged && BST.phase !== 'caught') boosterTrail.push(BST.pos);
+    if (F.state !== 'flight') {                       // the orbit and the way home, traced at the ship's centre
+      const r = EARTH_R_M + F.alt;
+      orbitTrail.push(_trailPt.set(r * Math.sin(F.theta), r * Math.cos(F.theta) - EARTH_R_M, 0));
+    }
+    if (F.warp > warpCap()) setWarp(warpCap());      // leaving a coast: never stay above the cap
+    else if (!ui.fast.disabled !== (F.warp < warpCap())) setWarp(F.warp);   // refresh the + button when the cap changes
   }
 }
 
@@ -1937,10 +2199,19 @@ function animateHardware(dt) {
   armS.close += (armT.close - armS.close) * (1 - Math.exp(-dt * F.warp * 3));
   const open = armS.chop * (1 - armS.close) * 0.95;   // chopsticks swing open for launch, close on the booster
   arms.left.rotation.y = -open; arms.right.rotation.y = open;
-  arms.carriage.position.y = CH + armS.chop * CARRIAGE_LIFT;
+  arms.carriage.position.y = CH + armS.chop * CARRIAGE_LIFT + carriageOffset();
   arms.qd.rotation.y = armS.qd * 1.45;
   explode += (explodeTarget - explode) * (1 - Math.exp(-dt * 3));
   ship.position.y = BH + explode;
+  // Starship's flaps: small trims in re-entry, active steering in the belly-flop, folded back for the flip
+  const tau = F.state === 'orbit' || F.state === 'done' ? F.T - SR.t0 : -1e9;
+  ship.userData.hinges.forEach(({ h, side, fwd }, i) => {
+    let a = 0;
+    if (tau >= TAU.flip) a = fwd ? 1.1 : 0.45;
+    else if (tau >= TAU.subsonic) a = (fwd ? 0.1 : -0.05) + 0.22 * Math.sin(F.T * 1.1 + i * 1.9);
+    else if (tau >= TAU.ei - 60) a = (fwd ? 0.15 : -0.1) + 0.05 * Math.sin(F.T * 0.15 + i * 1.9);
+    h.rotation.y += (side * a - h.rotation.y) * (1 - Math.exp(-dt * 4));   // + folds toward the leeward side
+  });
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════════
@@ -1960,25 +2231,37 @@ const _dir = new V3(), followPt = new V3();
    The offset lives in the vehicle's local frame (local "up" = away from Earth's centre), so the
    view stays upright as the ship travels around the planet. */
 const orbitOff = new V3(-160, -25, 185), centerLag = new V3(), posLag = new V3(), _wOff = new V3();
-const orbiting = () => follow && F.state !== 'idle' && (followWho === 'ship' || F.staged);
-const rocketPoint = () => followWho === 'booster' && F.staged
-  ? booster.localToWorld(followPt.set(0, BH * 0.55, 0))
-  : stack.localToWorld(followPt.set(0, F.staged ? BH + 26 : 60, 0));
+const orbiting = () => follow && F.state !== 'idle' && (followWho !== 'booster' || F.staged);
+const rocketPoint = () => followWho === 'earth' ? followPt.copy(EC)
+  : followWho === 'booster' && F.staged ? booster.localToWorld(followPt.set(0, BH * 0.55, 0))
+  : stack.localToWorld(followPt.set(0, F.staged ? BH + SH / 2 : 60, 0));
+/* whole-globe view: Earth's centre is the pivot, seen from 24,000 km, 25° off the orbit plane with the orbit's axis (+z) as
+   "up", so the orbit reads as a ring around the globe. The deorbit point (the bottom of the ring in site terms) is on the near
+   side, so the camera's glide back to the ship never passes through Earth. */
+const GLOBE_OFF = new V3(0, -Math.cos(25 * RAD), Math.sin(25 * RAD)).multiplyScalar(24e6);
+const ORBIT_AXIS = new V3(0, 0, 1);
+let upBlend = 0;   // 0: camera "up" is the local vertical; 1: the orbit's axis (the globe view)
+const _gDir = new V3(), _sw = new V3();
 const frameAngle = p => Math.atan2(p.x, p.y + EARTH_R_M);
 const ZAXIS = new V3(0, 0, 1);
 const toWorldOff = (off, tgt, out) => out.copy(off).applyAxisAngle(ZAXIS, -frameAngle(tgt));
 const toLocalOff = (w, tgt, out) => out.copy(w).applyAxisAngle(ZAXIS, frameAngle(tgt));
 function orbit(dx, dy) {
-  const r = orbitOff.length() || 1;
-  let theta = Math.atan2(orbitOff.x, orbitOff.z), phi = Math.acos(Math.max(-1, Math.min(1, orbitOff.y / r)));
+  const globe = follow && followWho === 'earth';   // the globe view turns about the orbit's axis (+z) instead of the local vertical
+  const o = globe ? _sw.set(orbitOff.x, orbitOff.z, -orbitOff.y) : _sw.copy(orbitOff);
+  const r = o.length() || 1;
+  let theta = Math.atan2(o.x, o.z), phi = Math.acos(Math.max(-1, Math.min(1, o.y / r)));
   theta -= dx * 0.006; phi -= dy * 0.006;
-  phi = Math.max(0.05, Math.min(Math.PI - 0.05, phi));
-  orbitOff.set(r * Math.sin(phi) * Math.sin(theta), r * Math.cos(phi), r * Math.sin(phi) * Math.cos(theta));
+  const lim = globe ? 0.3 : 0.05;   // stay off the poles, where "up" would flip
+  phi = Math.max(lim, Math.min(Math.PI - lim, phi));
+  o.set(r * Math.sin(phi) * Math.sin(theta), r * Math.cos(phi), r * Math.sin(phi) * Math.cos(theta));
+  if (globe) orbitOff.set(o.x, -o.z, o.y); else orbitOff.copy(o);
   orbitGoal = null;
 }
 function zoomOrbit(f) {
   const r = orbitOff.length();
-  orbitOff.multiplyScalar(Math.max(25, Math.min(30000, r * f)) / r);
+  const [lo, hi] = follow && followWho === 'earth' ? [9e6, 6e7] : [25, 30000];
+  orbitOff.multiplyScalar(Math.max(lo, Math.min(hi, r * f)) / r);
   orbitGoal = null;
 }
 const _lookUp = new V3(), _lookRight = new V3(), _lookTry = new V3();
@@ -2067,6 +2350,10 @@ const VIEWS = {
 function flyTo(pos, target, dur = 1.4) {
   const narrow = innerWidth / innerHeight < 0.85 ? 1.55 : 1;
   const p = target.clone().add(pos.clone().sub(target).multiplyScalar(narrow));
+  if (altOf(camera.position) > 50000) {   // from orbit or the globe view a straight glide could cross Earth: cut instead
+    camera.position.copy(p); controls.target.copy(target); fly = null; upBlend = 0; posLag.set(0, 0, 0); centerLag.set(0, 0, 0);
+    return;
+  }
   fly = { p0: camera.position.clone(), t0: controls.target.clone(), p1: p, t1: target.clone(), t: 0, dur };
 }
 function setView(name) {
@@ -2146,17 +2433,24 @@ function updateCamera(realDt) {
   if (orb) {
     const tgt = rocketPoint();
     if (!wasOrbiting || retargetPending) {   // keep the current view, then glide to the followed vehicle
-      fly = null; retargetPending = false;
+      fly = null; retargetPending = false; orbitGoal = null;
       const w = _wOff.subVectors(camera.position, tgt), d = w.length();
-      if (d > 3000 || d < 25) { orbitOff.set(-150, 40, 175); posLag.copy(w).sub(toWorldOff(orbitOff, tgt, _dir)); }
+      if (followWho === 'earth') { orbitOff.copy(w); posLag.set(0, 0, 0); orbitGoal = GLOBE_OFF.clone().multiplyScalar(innerWidth / innerHeight < 0.85 ? 2 : 1); }   // farther on tall screens
+      else if (d > 3000 || d < 25) { orbitOff.set(-150, 40, 175); posLag.copy(w).sub(toWorldOff(orbitOff, tgt, _dir)); }
       else { toLocalOff(w, tgt, orbitOff); posLag.set(0, 0, 0); }
       centerLag.subVectors(controls.target, tgt);
     }
-    if (orbitGoal) {
+    if (orbitGoal && followWho === 'earth') {
+      // swing round the globe (direction and log-distance eased separately), never straight through it
+      const k = 1 - Math.exp(-realDt * 2.5), L = orbitOff.length(), Lg = orbitGoal.length();
+      _gDir.copy(orbitGoal).divideScalar(Lg);
+      orbitOff.divideScalar(L).lerp(_gDir, k).normalize().multiplyScalar(L * Math.pow(Lg / L, k));
+      if (orbitOff.distanceTo(orbitGoal) < Lg * 1e-4) orbitGoal = null;
+    } else if (orbitGoal) {
       orbitOff.lerp(orbitGoal, 1 - Math.exp(-realDt * 2.5));
       if (orbitOff.distanceTo(orbitGoal) < 0.5) orbitGoal = null;
     }
-    centerLag.multiplyScalar(Math.exp(-realDt * 4));
+    centerLag.multiplyScalar(Math.exp(-realDt * (followWho === 'earth' ? 1.2 : 4)));   // the globe view swings its aim slowly
     posLag.multiplyScalar(Math.exp(-realDt * 2.2));
     controls.target.copy(tgt).add(centerLag);
     camera.position.copy(tgt).add(toWorldOff(orbitOff, tgt, _wOff)).add(posLag);
@@ -2169,7 +2463,8 @@ function updateCamera(realDt) {
     if (fly.t >= 1) fly = null;
   }
   wasOrbiting = orb;
-  camera.up.copy(camera.position).sub(EC).normalize();
+  upBlend += ((orb && followWho === 'earth' ? 1 : 0) - upBlend) * (1 - Math.exp(-realDt * 2.5));
+  camera.up.copy(camera.position).sub(EC).normalize().lerp(ORBIT_AXIS, upBlend).normalize();
   camera.lookAt(controls.target);
 }
 
@@ -2238,10 +2533,10 @@ const INFO = {
   booster: ['Stage 1', 'Super Heavy', 'Reusable first stage. Stainless steel tanks hold liquid oxygen and liquid methane. After separation it flies back and is caught by the tower.', [['Height', `${B.height} m`], ['Diameter', `${ST.diameter} m`], ['Engines', `${B.engines} Raptor`], ['Propellant', B.prop]]],
   engines: ['Propulsion', 'Raptor cluster', `Full-flow staged combustion methalox engines. The inner ${B.gimbal} gimbal for steering; the outer ${B.fixed} are fixed.`, [['Count', `${B.engines}`], ['Center ring', `${B.rings[0]}`], ['Middle ring', `${B.rings[1]}`], ['Outer ring', `${B.rings[2]}`]]],
   fins: ['Aero control', 'Grid fins', `${B.gridFins} steel lattice fins steer the booster on its way home (watch them move during the return). The chopsticks catch it just below them.`, [['Count', `${B.gridFins}`], ['Location', 'Forward dome']]],
-  ship: ['Stage 2', 'Starship', 'Fully reusable upper stage and spacecraft. On real flights it re-enters belly-first, steering with its flaps; here it stays in orbit.', [['Height', `${SHP.height} m`], ['Diameter', `${ST.diameter} m`], ['Engines', `${SHP.rsl} RSL + ${SHP.rvac} RVac`], ['Propellant', SHP.prop], ['Payload', ST.payload]]],
+  ship: ['Stage 2', 'Starship', 'Fully reusable upper stage and spacecraft. After one orbit it re-enters belly-first, steers with its flaps, flips upright and is caught by the chopsticks.', [['Height', `${SHP.height} m`], ['Diameter', `${ST.diameter} m`], ['Engines', `${SHP.rsl} RSL + ${SHP.rvac} RVac`], ['Propellant', SHP.prop], ['Payload', ST.payload]]],
   shipEngines: ['Propulsion', 'Ship engines', `${SHP.rsl} sea-level Raptors handle landing and steering. ${SHP.rvac} vacuum Raptors with large nozzles push the ship to orbit.`, [['Sea-level', `${SHP.rsl}`], ['Vacuum', `${SHP.rvac}`]]],
   shield: ['Thermal protection', 'Heat shield', 'Hexagonal ceramic tiles cover the windward side to survive re-entry heating.', [['Tiles', SHP.tiles], ['Coverage', 'Windward half']]],
-  flaps: ['Aero control', 'Flaps', `${SHP.flaps} flaps (2 forward, 2 aft) steer the ship during its belly-flop descent on real flights.`, [['Forward', '2'], ['Aft', '2']]],
+  flaps: ['Aero control', 'Flaps', `${SHP.flaps} flaps (2 forward, 2 aft) steer the ship through re-entry and its belly-flop descent, then fold back for the flip. Catch pins beside the forward flaps rest on the chopsticks.`, [['Forward', '2'], ['Aft', '2']]],
   olm: ['Ground systems', 'Orbital launch mount', `${SITE.pad} design: a square steel mount with a water-cooled top plate, its sides sloping out to a wider base on the rim of the flame trench. It holds the fully fueled stack with hold-down clamps until full thrust.`, [['Pad', SITE.pad], ['Deck height', `≈${SITE.table} m`], ['Footprint', `≈${SITE.mount} m deck, ≈${SITE.mountBase} m at base`], ['Clamps', `${SITE.clamps}`], ['Quick disconnects', '2 (LOX, CH₄)']]],
   trench: ['Ground systems', 'Flame trench', 'Sunken concrete trench under the mount. A double-sided, water-cooled flame bucket splits the exhaust at its ridge and sends it out both ends; water floods the bucket during ignition.', [['Length', `≈${SITE.trench.length} m`], ['Width', `≈${SITE.trench.width} m`], ['Depth', `≈${SITE.trench.depth} m`], ['Cooling', `Water deluge · ${DELUGE.length} outlets`], ['Deluge runs', `T−${-DELUGE_ON} s to T+${DELUGE_OFF} s`]]],
   tower: ['Ground systems', 'Integration tower', 'Steel lattice tower that stacks both stages and, with its arms, catches the returning booster.', [['Height', `≈${SITE.tower} m`], ['Arm carriage', 'Vertical rail']]],
@@ -2373,7 +2668,7 @@ setDimsVisible(true);
    The cap itself (MAX_FPS) and the calm / capped flags are in the shared state block (chapter 1). */
 let lastDraw = 0, lastHgt = 0;
 function sceneBusy(now) {
-  return (F.state !== 'idle' && !paused) || fly || orbitGoal || keys.size || pointers.size ||
+  return (F.state !== 'idle' && F.state !== 'done' && !paused) || fly || orbitGoal || keys.size || pointers.size ||
     now - lastPoke < 900 || Math.abs(explodeTarget - explode) > 0.01 ||
     Math.abs(armT.chop - armS.chop) > 0.001 || Math.abs(armT.qd - armS.qd) > 0.001 || Math.abs(armT.close - armS.close) > 0.001 ||
     posLag.lengthSq() > 0.01 || centerLag.lengthSq() > 0.01 || pClock <= pBusyUntil;
